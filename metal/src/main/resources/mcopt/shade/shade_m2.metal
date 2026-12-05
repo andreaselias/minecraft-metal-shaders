@@ -682,13 +682,30 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 				float3 u = float3(0.40, 0.55, 0.70), v = float3(0.25, 0.20, 0.12);
 				float3 I = 1.0 - u * (1.0 - mu) - v * (1.0 - mu) * (1.0 - mu);
 				float edge = smoothstep(1.0 + w, 1.0 - w, rho);
-				sky += sunLight * (160.0 * (1.0 - 0.9 * rain)) * I * edge * above;
+				// (bigger discs) the disc is twice as wide as it was (ShadeLook.SUN_DISC): a quarter of the radiance keeps its light,
+				// and with it the bloom around it, as they were
+				sky += sunLight * (40.0 * (1.0 - 0.9 * rain)) * I * edge * above;
 			}
 		}
 	}
-	bool procedural = shadeFeature(L, SHADE_FEATURE_STARS);
-	float night = L.night.x;
-	if (procedural && dir.y > -0.03 && (night > 0.0 || dot(dir, f.moonDirWorld.xyz) > 0.999)) {
+	// (moon halo) the moon's aureole: the glow the sun has above, from the moonlight (the frame's light by night, which
+	// already fades in rain and at dusk). It follows the disc's brightness, not the light's (shadeGlintDisc: the new moon
+	// keeps 35 % of the light and shows no disc, so no halo either). L.user5.w = user.moonHalo
+	if (L.user5.w > 0.0 && f.lightDirWorld.w < 0.5) {
+		float cosM = dot(dir, f.moonDirWorld.xyz);
+		// (0.2, against the sun's 0.35: the moon's disc is dim next to its light, and a stronger glow washed its edge out)
+		float aureole = (shadeHG(cosM, 0.85) - shadeHG(cosM, 0.6)) * 0.2 * f.atmosphere.z * (1.0 - 0.7 * rain);
+		sky += f.sunColor.rgb * (max(aureole, 0.0) * L.user5.w * shadeGlintDisc(f)) * above;
+	}
+	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
+	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc
+	bool ownMoon = L.user5.x <= 0.0;
+	float night = shadeFeature(L, SHADE_FEATURE_STARS) ? L.night.x : 0.0;
+	float3 md = f.moonDirWorld.xyz;
+	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
+	float cm = dot(dir, md);
+	bool atMoon = cm > 0.9 && cm > cos(rm * 1.2);
+	if (dir.y > -0.03 && (night > 0.0 || (ownMoon && atMoon))) {
 		// star space (wheels with the tilted sun path)
 		float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
 		float clear = (1.0 - rain) * above;
@@ -705,25 +722,91 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		float cover = 0.0;
 		float3 moonLight = float3(0.0);
 		// moon
-		float3 md = f.moonDirWorld.xyz;
-		float rm = L.sunGeom.z;
-		float cm = dot(dir, md);
-		if (cm > cos(rm * 1.2)) {
-			float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
-			float3 right = cross(up, md);
-			float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
-			if (dot(q, q) < 1.0) {
-				float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
-				float moonUp = smoothstep(-0.02, 0.02, md.y);
-				// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
-				// horizon at dusk, on the unlit part of the moon)
-				cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
-				moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+		if (atMoon) {
+			float moonUp = smoothstep(-0.02, 0.02, md.y);
+			if (ownMoon) {
+				float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
+				float3 right = cross(up, md);
+				float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
+				if (dot(q, q) < 1.0) {
+					float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
+					// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
+					// horizon at dusk, on the unlit part of the moon)
+					cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
+					moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+				}
+			} else {
+				// (pack moon) the kept texture's disc hides what lies behind it too; its light is the texture's (celestial.fs.metal)
+				cover = moonUp * (1.0 - smoothstep(0.9, 1.0, acos(clamp(cm, -1.0, 1.0)) / rm));
 			}
 		}
 		sky += behind * (1.0 - cover) + moonLight * cover;
 	}
 	return sky;
+}
+
+// (rainbow) The rainbow after rain (ShadeLook.user6.x: how much shows, weather.Rainbow): rgb the light the shower's drops send
+// to the eye along dir, a the share of what lies behind them that they take. The primary bow sits 42 degrees from the point
+// opposite the sun, red outside; the secondary at 52, fainter, its colours the other way round. Both a little wider than the
+// real ones (3.2 and 4.4 degrees for about 2 and 3.5): at a game's field of view the real width is a few pixels. Lit by the
+// sun's light at the ground, so the bow reddens toward sunset as the real one does. Inside the primary the drops send a pale
+// veil of the same light (fading toward the middle, rosy under the violet): the sky in the bow is lighter than the sky around
+// it. The drops are a curtain of rain as well: grey with the sky's light, it takes a share of what lies behind it, most low
+// over the horizon opposite the sun (the eye looks through the most rain there; the horizon's own haze stands in front of
+// it), less higher up and to the sides: the dark ground a bow stands out against. Rain hangs under the clouds, between the
+// eye and them, so the sky draws all of this over its clouds (sky.fs.metal) and the land hides its feet. The shower has moved off, though: where the clouds' base is nearer than its
+// near edge the eye reaches no drop under them, and the bow fades toward its top with the eye close under the clouds (user6.w,
+// the base's height over the eye in shower distances). The sun it stands opposite of is user6.yz, not the frame's: a
+// Minecraft day lasts twenty minutes, its sun moves 0.3 degrees a second, and a bow that followed it rose or sank by 18
+// degrees a minute, so it keeps the place it formed at (weather.Rainbow). (As it first was, added last over the land too, it
+// showed in patches against the near clouds and seemed to ride toward the player with them; behind every cloud, as it was
+// next, a clouded sky hid it; behind the near clouds only, they still covered its top.) Own code and constants; the colours
+// are three smooth bands (red, with a little of it again at the violet end, green and blue) across the bow's width t (0
+// inside, 1 outside), faded out at both edges, the outer one sharper.
+#define SHADE_RAINBOW_GAIN 0.15 // the bow's radiance over the sun's light at the ground, at full strength and 100 % (0.20 was
+                                 // too strong next to the sky in game: 75 % of it read as the natural bow)
+#define SHADE_RAINBOW_SECOND 0.2 // the secondary bow's light over the primary's
+#define SHADE_RAINBOW_VEIL 0.12 // the pale veil inside the primary over the bow's own light
+#define SHADE_RAINBOW_CURTAIN 0.6 // the share of the light behind it the rain's curtain would take at the horizon opposite the sun, at
+                                  // 100 % (0.46 at most, 9 degrees up; 0.8 with the gain at 0.20)
+#define SHADE_RAINBOW_DARKEST 0.9 // the most of it, however high the player's amount: past 100 % the curtain darkens with the bow's light
+                                  // (the light alone, as it was, hardly showed past 100 %: the tone curve takes most of it back)
+#define SHADE_RAINBOW_GREY 0.15 // the curtain's own light over the sky's light on the ground (ShadeFrame.ambientSky), half its colour
+#define SHADE_RAINBOW_FAR 3.0 // the shower's far edge over its near one: with the clouds' base beyond it the eye reaches all of its drops
+static inline float shadeBowBand(float x) {
+	float k = saturate(1.0 - x * x);
+	return k * k;
+}
+static inline float3 shadeBowColour(float t) {
+	float3 c = float3(shadeBowBand((t - 0.80) / 0.36) + 0.18 * shadeBowBand((t - 0.06) / 0.26), shadeBowBand((t - 0.52) / 0.30),
+		1.15 * shadeBowBand((t - 0.24) / 0.30));
+	return c * (smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.93, t));
+}
+static __attribute__((noinline)) float4 shadeRainbow(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
+	// the cosine of the angle from the point opposite the bow's sun (user6.yz along the sun's path, tilted as the frame's)
+	float c = -dot(dir, float3(L.user6.y, L.user6.z * f.sunPath.y, L.user6.z * f.sunPath.x));
+	if (dir.y <= -0.2 || f.lightDirWorld.w < 0.5 || c < 0.17) return float4(0.0); // by day only
+	// the drops the eye reaches under the clouds: fewer where the clouds' base is nearer than the shower; and down to the land
+	// that hides the bow's feet (from a hill the sky shows below the horizon)
+	float reach = smoothstep(-0.2, -0.03, dir.y) * smoothstep(1.0, SHADE_RAINBOW_FAR, L.user6.w / max(dir.y, 1e-3));
+	// the curtain: within 55 degrees of the point opposite the sun (none past 80), thinner with the height, and rising out of
+	// the horizon's haze (whole from 9 degrees up: the far land fades into that haze, and stood out white against a curtain
+	// that reached down to it)
+	float dark = min(SHADE_RAINBOW_CURTAIN * L.user6.x, SHADE_RAINBOW_DARKEST) * smoothstep(0.17, 0.574, c) * (0.5 / (0.5 + max(dir.y, 0.0)))
+		* smoothstep(0.02, 0.16, dir.y) * reach;
+	float3 light = mix(f.ambientSky.rgb, float3(shadeLuma(f.ambientSky.rgb)), 0.5) * (SHADE_RAINBOW_GREY * dark);
+	// the bow: 55 .. 39 degrees, .. 15.6 with the veil inside
+	if (c < 0.574 || c > 0.963) return float4(light, dark);
+	float a = acos(c) * 57.29578;
+	float t1 = (a - 39.6) / 3.2, t2 = (54.6 - a) / 4.4;
+	float3 bow = float3(0.0);
+	if (t1 > 0.0 && t1 < 1.0) bow = shadeBowColour(t1);
+	else if (t2 > 0.0 && t2 < 1.0) bow = shadeBowColour(t2) * SHADE_RAINBOW_SECOND;
+	// the veil inside the primary: whole up to its colours, gone 24 degrees further in; and a rosy edge under the violet, 5 degrees
+	// wide (the supernumerary bows, too fine to tell apart)
+	float veil = saturate(1.0 - (39.6 - a) / 24.0), edge = saturate(1.0 - (39.6 - a) / 5.0);
+	bow += SHADE_RAINBOW_VEIL * (veil * veil + float3(2.0, 1.44, 2.0) * (edge * edge)) * (1.0 - smoothstep(39.6, 42.2, a));
+	return float4(light + f.sunColor.rgb * bow * (SHADE_RAINBOW_GAIN * L.user6.x * reach), dark);
 }
 
 #endif

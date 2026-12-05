@@ -95,6 +95,17 @@ struct ShadeLook {
 	// display value, lifted so blacks sit at a paint-like grey instead of black), z the bloom-vignette coupling 0..1 (the
 	// vignette is spared where bloom is bright, so a glowing border keeps its glow), w 0
 	float4 fantasyPost;    // 1152
+	// (pack moon) Minecraft's own sun and moon textures (a resource pack's) while the player keeps them (celestial.vs.metal,
+	// celestial.fs.metal): x > 0 = the moon's texture instead of the sky's disc, at this brightness (mcopt.shade.moon=false,
+	// mcopt.shade.moonTexGain; 0 = the sky's own moon), y the kept sun quad's size (user.sunSize), z the kept moon quad's
+	// (user.moonSize), w (moon halo) the glow around the moon (user.moonHalo; 0 = none). While the moon is kept, sunGeom.z is
+	// its texture's disc (PackMoon): the stars hide behind it
+	float4 user5;          // 1168
+	// (rainbow) x how much of the rainbow shows (0 = none: after rain, with the sun out and low, weather.Rainbow; times
+	// user.rainbow), yz the sun it stands opposite of along the sun's path (x along the world's x, y up the path: the sun it
+	// formed under, not the frame's), w the clouds' base over the eye in shower distances (the eye reaches no drop under clouds
+	// nearer than the shower; 0 = no bow). The sky adds it over its clouds (sky.fs.metal, shadeRainbow in shade_m2.metal)
+	float4 user6;          // 1184
 };
 
 // ShadeLook.tier.y feature bits
