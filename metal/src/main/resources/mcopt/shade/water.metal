@@ -255,7 +255,7 @@ static inline int shadeWaterSprite(float2 uv, float2 tol, constant ShadeWaterPar
 // 48 blocks above it): the uv lands beyond the rectangle by 169 ulp at most where it changes fastest (a grazing view: 2e-5 pixels)
 // and by 3 ulp where it hardly changes (the eye just over the water, looking down: 0.11 pixels); either term alone leaves some.
 static inline float2 shadeWaterSpriteTol(float2 du, float2 dv) {
-	return (abs(du) + abs(dv)) * (1.0 / 16.0) + 4e-6;
+	return min((abs(du) + abs(dv)) * (1.0 / 16.0) + 4e-6, 2e-5);
 }
 
 // ---- reading the copies --------------------------------------------------------------------------------------------------
@@ -2920,6 +2920,15 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #endif
 
 	float3 color = mix(body, refl, fres) + glint * (wp.tune.z * (w.look != nullptr ? w.look->user2.x : 1.0)); // (1.1) user2.x: the glint
+	// (fantasy style) the iridescent rim on the water's crests: the same cyan->violet Fresnel edge the terrain has, on the
+	// surface's own normal against the eye. It is ADDITIVE, like the terrain's: a light of its own, not a tint of the water.
+	// It rides the crests (where the surface turns away from the eye), so it traces the swell's ridges.
+	if (w.look != nullptr && w.look->fantasyMagic.x > 0.0) {
+		// sceneLight: the water's own radiance here (body + reflection + glint), so the rim is a fraction of what the surface
+		// reflects rather than a fixed radiance onto a near-black sea (see shadeFantasyRim).
+		float3 rim = shadeFantasyRim(half3(n), pe, w.sky, dist, color, *w.look);
+		color += rim * (open * 0.5 + 0.5);
+	}
 	if (f.flags.w == 5) return float3(hitWeight, fres, 0.0) / max(w.exposure, 1e-3);                               // debug: SSR hits, Fresnel
 
 #if defined(SHADE_SSRH_DEBUG) && defined(SHADE_LEAN_ABOVE)
