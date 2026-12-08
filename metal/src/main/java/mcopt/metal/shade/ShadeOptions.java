@@ -138,6 +138,9 @@ public final class ShadeOptions {
 			pct(ShadeLook.CAVE_GLOW_KEY, "Bloques de brillo tenue", "Weak glowing blocks",
 				"Luz de fuentes débiles como los líquenes luminosos y las bayas luminosas. Al 0 % conserva un brillo parecido al de Minecraft. Requiere Aspecto de cuevas.",
 				"Light from weak sources such as glow lichen and glow berries. At 0%, keeps a vanilla-like minimum. Requires Cave look.", 0, 200, 100),
+			pct(mcopt.metal.shade.light.ColorLights.ORE_LIGHT_KEY, "Luz coloreada de minerales", "Colored ore light",
+				"Los minerales iluminan suavemente las superficies cercanas con su propio color. 0 % desactiva el efecto. Requiere HDR.",
+				"Ores cast their own color onto nearby surfaces. 0% turns the effect off. Requires HDR.", 0, mcopt.metal.shade.light.ColorLights.ORE_LIGHT_MAX, 0),
 			custom(U + "torchKelvin", "Tono antorchas", "Torch colour", "Natural: el naranja de siempre. Menos grados: más rojo. Más grados: más blanco.",
 				"Natural: the usual orange. Fewer kelvin: redder. More kelvin: whiter.", 0, 47, () -> 0, p -> p == 0 ? "0" : Integer.toString(1700 + p * 100),
 				v -> {
