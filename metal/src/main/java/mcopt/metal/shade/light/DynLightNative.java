@@ -43,7 +43,6 @@ final class DynLightNative {
 	private static final MethodHandle CL_IDS = fn("mc_cl_ids", JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle CL_LIST = fn("mc_cl_list", JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle CL_HEADER = fn("mc_cl_header", null, JAVA_LONG, JAVA_LONG);
-	private static final MethodHandle CL_ORE_PAGES = fn("mc_cl_ore_pages", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
 	private static final MethodHandle CL_FRAME = fn("mc_cl_frame", null, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT);
 
 	private DynLightNative() {
@@ -112,14 +111,6 @@ final class DynLightNative {
 	static void clHeader(long state, long bytes) {
 		try {
 			CL_HEADER.invokeExact(state, bytes);
-		} catch (Throwable t) {
-			throw rethrow(t);
-		}
-	}
-
-	static boolean clOrePages(long enc, long state, long bytes, int count, boolean reset) {
-		try {
-			return (int) CL_ORE_PAGES.invokeExact(enc, state, bytes, count, reset ? 1 : 0) != 0;
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}

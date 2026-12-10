@@ -31,27 +31,25 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Byte layout = ColorLights.header (112 bytes).
+// Byte layout = ColorLights.header (96 bytes).
 struct ShadeColorLights {
 	int4 fineMin;    // xyz the fine window's first section (world section coordinates), w active channel bits
 	int4 fineDim;    // xyz sections per axis, w bit 0 RGB, bit 1 weak emission
 	int4 coarseMin;  // xyz the coarse window's first coarse section (64-block units), w the coarse slots' first cell (fine slots x 4096)
 	int4 coarseDim;  // xyz coarse sections per axis, w bit 0 RGB
 	float4 tune;     // x strength (mcopt.shade.coloredLights.strength; 0 = off), y glow (.glow), z the edge band (blocks), w Cave look active
-	float4 ore;      // xyz nearby ore-light volume origin in blocks, w independent strength
-	float4 orePages; // x the visible-section pages are available
+	float4 ore;      // xyz local 64^3 ore-bounce volume origin in blocks, w active bounce strength (0 = off or no ores in box)
 };
 
 #define SHADE_CL_WEAK_ID 144u
 #define SHADE_CL_BERRY_ID 208u
+#define SHADE_CL_ORE_ID 224u
+#define SHADE_CL_ORE_LIT_REDSTONE 233u
+#define SHADE_CL_ORE_SIZE 64
 #define SHADE_CL_SKIP_RGB (1u << 30)
 #define SHADE_CL_SKIP_GLOW (1u << 29)
 #define SHADE_CL_NO_GLOW_SEED (1u << 28)
 #define SHADE_CL_SLOT_MASK ((1u << 28) - 1u)
-#define SHADE_CL_ORE_ID 224u
-#define SHADE_CL_REDSTONE_LIT_ID 233u
-#define SHADE_CL_UNAVAILABLE_ID 234u
-#define SHADE_CL_ORE_SIZE 64
 #define SHADE_CL_BIAS 16.0
 #define SHADE_CL_DARK_BELOW ((SHADE_CL_BIAS - 3.0) * 8.0) // a cell whose brightest channel is under level -3 holds no light
 
@@ -60,17 +58,17 @@ struct ShadeColorLights {
 // light curve that lit almost nothing, so its red would never show; amethyst 5 likewise).
 constant float4 SHADE_CL_CLASS[8] = {
 	float4( 0.000,  0.000,  0.000,  0.0), // 0 torch-coloured (everything else that emits light)
-	float4(-4.131, -1.679,  0.000,  0.0), // 1 soul fire (0.19, 1.04, 3.33)
-	float4( 0.000, -2.000, -1.690, 11.0), // 2 redstone (1.0, 0.25, 0.31)
-	float4(-1.826,  0.000, -0.210,  0.0), // 3 copper (0.375, 1.33, 1.15)
-	float4(-2.874, -2.563,  0.000,  8.0), // 4 purple: nether portal, crying obsidian, amethyst (0.54, 0.67, 3.96)
-	float4(-2.136, -0.234,  0.000,  0.0), // 5 verdant froglight (0.38, 1.42, 1.67)
-	float4(-2.164, -1.883,  0.000,  0.0), // 6 pearlescent froglight (0.79, 0.96, 3.54)
-	float4(-2.987, -1.572,  0.000,  0.0), // 7 sea lantern, conduit (0.42, 1.12, 3.33)
+	float4(-6.506, -2.488,  0.000, 13.0), // 1 soul fire (0.11, 0.76, 1.00; boosted from lv 10 -> 13 for vibrant cyan glow)
+	float4( 0.000, -1.829, -0.737, 11.0), // 2 redstone (1.00, 0.12, 0.06)
+	float4(-2.602, -0.536,  0.000,  0.0), // 3 copper (0.56, 1.00, 0.34)
+	float4(-3.878, -3.343,  0.000,  9.0), // 4 purple: nether portal, crying obsidian, amethyst (0.68, 0.42, 1.00)
+	float4(-3.135, -1.003,  0.000,  0.0), // 5 verdant froglight (0.535, 1.00, 0.470)
+	float4(-3.163, -2.651,  0.000,  0.0), // 6 pearlescent froglight (1.00, 0.608, 0.896)
+	float4(-3.986, -2.342,  0.000,  0.0), // 7 sea lantern, conduit (0.631, 0.841, 1.00)
 };
-// A torch-relative colour's luminance (the torch colour ShadeFrame.blockLight 2.4, 1.2, 0.48 times Rec. 709, normalised): 1 for a
+// A torch-relative colour's luminance (the torch colour ShadeFrame.blockLight 3.8, 1.62, 0.38 times Rec. 709, normalised): 1 for a
 // torch, so a coloured light is as bright as a torch of its level, only its colour differs.
-constant float3 SHADE_CL_LUMW = float3(0.3636, 0.6117, 0.0247);
+constant float3 SHADE_CL_LUMW = float3(0.4052, 0.5811, 0.0137);
 
 
 static inline int3 shadeClMod(int3 a, int3 m) {
@@ -113,50 +111,48 @@ static inline float shadeClWeakCoverage(float2 levels, float blockLevel) {
 }
 
 #ifdef SHADE_CL_KERNELS
-
 static inline uint shadeClOrdinaryId(uint id) {
 	if (id < SHADE_CL_ORE_ID) return id;
-	if (id == SHADE_CL_UNAVAILABLE_ID) return 0u;
-	return id == SHADE_CL_REDSTONE_LIT_ID ? 57u : 15u;
+	return id == SHADE_CL_ORE_LIT_REDSTONE ? 57u : 15u;
 }
 
-// These are linear light colors, independent of the torch tint.
-constant float3 SHADE_CL_ORE_COLOR[9] = {
-	float3(0.23, 0.75, 1.0),   // diamond
-	float3(0.15, 1.0, 0.23),   // emerald
-	float3(0.17, 0.38, 1.0),   // lapis
-	float3(0.88, 0.81, 0.64),  // quartz
-	float3(0.24, 0.25, 0.27),  // coal
-	float3(0.84, 0.60, 0.40),  // iron
-	float3(1.0, 0.40, 0.17),   // copper
-	float3(1.0, 0.72, 0.15),   // gold
-	float3(1.0, 0.15, 0.10)    // redstone
+// Linear RGB bounce colors for glowing ores (coal omitted; iron, quartz and ancient debris kept subtle).
+constant float3 SHADE_CL_ORE_COLOR[10] = {
+	float3(0.20, 0.84, 1.00), // 224 diamond
+	float3(0.14, 1.00, 0.30), // 225 emerald
+	float3(0.16, 0.38, 1.00), // 226 lapis
+	float3(0.95, 0.14, 0.08), // 227 redstone (unlit)
+	float3(1.00, 0.72, 0.14), // 228 gold / nether gold
+	float3(1.00, 0.44, 0.18), // 229 copper
+	float3(0.46, 0.38, 0.30), // 230 iron (subtle warm metallic)
+	float3(0.55, 0.50, 0.42), // 231 nether quartz
+	float3(0.42, 0.24, 0.14), // 232 ancient debris
+	float3(1.00, 0.16, 0.09)  // 233 redstone (lit)
 };
 
+// Local 64^3 pure-GPU flood fill for opt-in glowing ores; runs only when ores exist in the box and the origin/sections changed.
 kernel void shade_cl_ore(uint3 t [[thread_position_in_grid]], constant ShadeColorLights &H [[buffer(0)]],
-	constant uint &step [[buffer(1)]], device const uchar *ids [[buffer(2)]],
-	texture3d<float, access::read> previous [[texture(0)]], texture3d<float, access::write> next [[texture(1)]]) {
+                         constant uint &step [[buffer(1)]], device const uchar *ids [[buffer(2)]],
+                         texture3d<float, access::read> previous [[texture(0)]], texture3d<float, access::write> next [[texture(1)]]) {
 	int3 world = int3(H.ore.xyz) + int3(t);
-	int3 dm = H.fineDim.xyz;
-	int3 section = (world >> 4) & (dm - 1);
-	uint slot = uint((section.y * dm.z + section.z) * dm.x + section.x);
-	uint id = ids[slot * 4096u + shadeClCell(world)];
-	float3 light = 0.0;
-	if (id >= SHADE_CL_ORE_ID && id <= SHADE_CL_REDSTONE_LIT_ID) {
-		light = SHADE_CL_ORE_COLOR[min(id - SHADE_CL_ORE_ID, 8u)];
-	} else if (step != 0u && id != 15u && id != SHADE_CL_UNAVAILABLE_ID) {
+	int slot = shadeClSlot(world >> 4, H.fineMin, H.fineDim);
+	uint id = slot >= 0 ? ids[uint(slot) * 4096u + shadeClCell(world)] : 15u;
+	float3 light = float3(0.0);
+	if (id >= SHADE_CL_ORE_ID && id <= SHADE_CL_ORE_LIT_REDSTONE) {
+		light = SHADE_CL_ORE_COLOR[id - SHADE_CL_ORE_ID];
+	} else if (step != 0u && id != 15u) {
 		const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
 		for (int i = 0; i < 6; i++) {
 			int3 n = int3(t) + dirs[i];
 			if (all(n >= 0) && all(n < SHADE_CL_ORE_SIZE))
 				light = max(light, previous.read(uint3(n)).rgb);
 		}
-		// Each open voxel attenuates the light. Opaque cells never relay it.
 		float damp = id >= 1u && id <= 14u ? float(id) : 1.0;
 		light *= 0.56 / damp;
 	}
 	next.write(float4(light, 0.0), t);
 }
+
 // One step of the spread for the cells of the listed slots (threadgroups of 8^3: eight a slot). list: per entry the slot, bit 31
 // set for a coarse one. A cell reads its six neighbours as they are now (other threads may have written theirs this step: either
 // value is a valid one, and the spread only converges faster), across slots, nothing from outside the window or from an opaque cell.
@@ -248,38 +244,16 @@ kernel void shade_cl_clear(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 }
 #else
 
-static inline float3 shadeOreLightAt(constant ShadeColorLights &H, texture3d<float> volume,
-	texture2d<float> pages, device const ushort4 *pageMap, int3 cameraBlock, float3 receiver, float3 local,
-	float cameraDistanceSq, half sky) {
+static inline float3 shadeOreLightAt(constant ShadeColorLights &H, texture3d<float> oreVol, int3 cameraBlock, float3 local, half sky) {
 	if (H.ore.w <= 0.0) return float3(0.0);
-	constexpr sampler oreSampler(filter::linear, address::clamp_to_edge, coord::normalized);
-	float daylight = mix(1.0, 0.32, smoothstep(0.18, 0.85, float(sky)));
-	float gain = 0.19 * H.ore.w * daylight;
-	if (H.orePages.x > 0.0) {
-		int3 section = (cameraBlock + int3(floor(receiver))) >> 4;
-		uint at = uint((section.x & 127) | ((section.z & 127) << 7) | ((section.y & 31) << 14));
-		ushort4 entry = pageMap[at];
-		if (entry.w > 0u && all(entry.xyz == ushort3(section))) {
-			uint tile = uint(entry.w) - 1u;
-			float2 origin = float2((tile & 63u) * 18u, (tile >> 6u) * 324u);
-			float3 grid = clamp(float3(cameraBlock - section * 16) + local + 0.5, 0.0, 17.0);
-			float z = floor(grid.z);
-			float2 size = float2(pages.get_width(), pages.get_height());
-			float2 uv0 = (origin + grid.xy + float2(0.5, 0.5 + 18.0 * z)) / size;
-			float2 uv1 = uv0 + float2(0.0, z < 17.0 ? 18.0 / size.y : 0.0);
-			return gain * mix(pages.sample(oreSampler, uv0).rgb, pages.sample(oreSampler, uv1).rgb, grid.z - z);
-		}
-	}
-
-	// The close volume is available while the sections around the camera are still baking.
-	float viewFade = 1.0 - smoothstep(15.0 * 15.0, 19.0 * 19.0, cameraDistanceSq);
-	if (viewFade <= 0.0) return float3(0.0);
 	float size = float(SHADE_CL_ORE_SIZE);
 	float3 c = float3(cameraBlock - int3(H.ore.xyz)) + local;
 	float3 edge = min(c, size - c);
 	float border = min(edge.x, min(edge.y, edge.z));
 	if (border <= 0.0) return float3(0.0);
-	return volume.sample(oreSampler, c / size).rgb * (gain * viewFade * smoothstep(0.0, 4.0, border));
+	constexpr sampler oreSampler(filter::linear, address::clamp_to_edge, coord::normalized);
+	float daylight = mix(1.0, 0.28, smoothstep(0.20, 0.85, float(sky)));
+	return oreVol.sample(oreSampler, c / size).rgb * (0.24 * H.ore.w * daylight * smoothstep(0.0, 5.0, border));
 }
 
 // Decode the two source levels before interpolating, so ordinary evidence fades with its footprint.
@@ -324,6 +298,18 @@ static inline float shadeClInside(int3 qi, int4 mn, int4 dm, int u) {
 	return float(min(min(min(lo.x, lo.z), min(hi.x, hi.z)), min(lo.y, hi.y)));
 }
 
+// Weak-source attribution for receivers that need the block-light response without the RGB volume.
+static float shadeClWeakAt(constant ShadeColorLights &H, texture3d<float> fineTex, int3 qi, float3 qf,
+                          float block, float sky) {
+	if (H.tune.w <= 0.0 || block < 0.02 || sky >= 5.0 / 15.0) return 0.0;
+	float level = block * 15.0;
+	float fallback = shadeClWeakCoverage(float2(0.0), level);
+	if ((H.fineDim.w & 2) == 0) return fallback;
+	float weight = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / max(H.tune.z, 1.0));
+	if (weight <= 0.0) return fallback;
+	return mix(fallback, shadeClSample(H, fineTex, qi, qf, false, level).a, weight);
+}
+
 // What the coloured light adds to a surface's block-light term, in the units shadeLit2's torch term uses (times albedo x
 // ShadeFrame.ambientBlock), at point qi + qf (blocks, qi integer: own terrain's vertex stage evaluates it at each vertex, as vanilla
 // lights its vertices; shade_own_fs adds it per pixel), block its vanilla block light 0..1. Where the light reaching it is a torch's,
@@ -358,15 +344,15 @@ static float4 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> f
 	// how surely the surface's own block light is these lights': full while their level is within one of it, none once vanilla's is
 	// three brighter (a torch the volume doesn't hold yet: a section not read, past the window)
 	float w = saturate(1.0 - (bl - level - 1.0) * 0.5) * H.tune.x;
-	float b7 = block * block * block;
-	b7 = b7 * b7 * block;
-	float F = (2.2 * b7 + 0.55 * pow(max(block, 1e-3), 2.4)) * (1.0 / 2.75);
+	float b3 = block * block * block;
+	float b9 = b3 * b3 * b3;
+	float F = 0.76 * b9 + 0.24 * pow(max(block, 1e-3), 3.2);
 	float3 add = F * w * (tint - 1.0);
 	if (level > bl + 0.25 && H.tune.y > 0.0) {
 		// the boosted lights' own light past vanilla's (only a coloured one: a torch-coloured light has no saturation)
-		float c = saturate(level / 15.0), c7 = c * c * c;
-		c7 = c7 * c7 * c;
-		float Fc = (2.2 * c7 + 0.55 * pow(max(c, 1e-3), 2.4)) * (1.0 / 2.75);
+		float c = saturate(level / 15.0), c3 = c * c * c;
+		float c9 = c3 * c3 * c3;
+		float Fc = 0.76 * c9 + 0.24 * pow(max(c, 1e-3), 3.2);
 		float sat = saturate((1.0 - min(hue.x, min(hue.y, hue.z))) * 2.0);
 		add += max(Fc - F, 0.0) * sat * H.tune.y * H.tune.x * tint;
 	}

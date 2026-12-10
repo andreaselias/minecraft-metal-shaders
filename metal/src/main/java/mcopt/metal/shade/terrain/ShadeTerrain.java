@@ -117,6 +117,7 @@ public final class ShadeTerrain {
 			shadeFs = linker.downcallHandle(native_("mco_shade_fs"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
 			shadeBuilt = linker.downcallHandle(native_("mco_shade_built"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG));
 			shadePrewarm = linker.downcallHandle(native_("mco_shade_prewarm"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
+			if (mcopt.metal.shade.ShadeExperimental.PTGI) shadeSeen = linker.downcallHandle(native_("mco_shade_seen"), FunctionDescriptor.of(JAVA_INT));
 		} catch (Throwable t) {
 			throw new IllegalStateException("mcopt-shade: own terrain's shade slots", t);
 		}
@@ -144,13 +145,24 @@ public final class ShadeTerrain {
 		int woff = ShadeLean.waterOff();
 		if (woff != 0 && (translucentBits & ShadeMsl.LEAN_ABOVE) != 0) {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
-			if (woffReady(want)) translucentBits = want;
+			boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
+			if (woffReady(want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
+		}
+		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
+		boolean gi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running()
+			&& giReady(opaqueBits | ShadeMsl.GI, translucentBits | ShadeMsl.GI);
+		if (gi) {
+			opaqueBits |= ShadeMsl.GI;
+			translucentBits |= ShadeMsl.GI;
 		}
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
+		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
+		giVariant = gi;
 		int key = (opaqueBits & 255) | (translucentBits & 255) << 8 | (opaque != 0 ? 1 << 16 : 0)
-			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19;
+			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
+			| (gi ? 1 << 29 : 0);
 		try {
 			shadeFs.invokeExact(own, opaque, translucent, key, ShadeConfig.HDR ? 1 : 0);
 		} catch (Throwable t) {
@@ -159,6 +171,7 @@ public final class ShadeTerrain {
 		logBuilt(key);
 		frames++;
 		if (PREWARM_PIPELINES && (frames == 30 || frames == 1200)) prewarmPipelines();
+		else if (PREWARM_PIPELINES && gi) giPrewarmPipelines();
 		if (!said && opaque != 0) {
 			said = true;
 			System.out.println("[mcopt] shade: mcopt's own terrain lit per pixel (" + LIBRARIES.size() + " stage variants building or built)");
@@ -238,6 +251,67 @@ public final class ShadeTerrain {
 			});
 		}
 		return false;
+	}
+
+	private static volatile boolean giVariant;
+	private static boolean giPrewarmed;
+
+	/** (experimental path-traced GI) Whether this frame's terrain stages are the GI variant: only then can a frame capture its guides. */
+	public static boolean giVariant() {
+		return giVariant;
+	}
+
+	/**
+	 * (experimental path-traced GI) Whether the GI variants of this frame's two stages can be drawn with. Turning path tracing on
+	 * builds them in the background and starts tracing once they are ready, then the other lean variants' behind them; a variant
+	 * met later while tracing is built in the frame that needs it, as any lean variant is, so the traced history is kept.
+	 */
+	private static boolean giReady(int opaqueBits, int translucentBits) {
+		if (!giPrewarmed) {
+			giPrewarmed = true;
+			giStart(false, opaqueBits);
+			giStart(true, translucentBits);
+			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & ShadeMsl.GI) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
+		}
+		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
+		if (giVariant) { // tracing: built here if the background hasn't started on it
+			giNow(false, opaqueBits);
+			giNow(true, translucentBits);
+		}
+		if (!o.isDone() || !t.isDone()) return false;
+		if (o.join() != 0 && t.join() != 0) return true;
+		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
+		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
+		return false;
+	}
+
+	private static CompletableFuture<Long> giStart(boolean translucent, int bits) {
+		int key = (translucent ? TRANSLUCENT : 0) | bits;
+		CompletableFuture<Long> f = LIBRARIES.get(key);
+		if (f != null) return f;
+		// whoever takes the claim compiles it, once: the background task, or giNow in a frame that needs it first
+		java.util.concurrent.atomic.AtomicBoolean claim = GI_CLAIMS.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicBoolean());
+		CompletableFuture<Long> mine = new CompletableFuture<>();
+		f = LIBRARIES.putIfAbsent(key, mine);
+		if (f != null) return f;
+		Runnable task = () -> {
+			if (claim.compareAndSet(false, true)) mine.complete(compile(translucent, bits));
+		};
+		if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+		return mine;
+	}
+
+	private static final Map<Integer, java.util.concurrent.atomic.AtomicBoolean> GI_CLAIMS = new ConcurrentHashMap<>();
+
+	/**
+	 * A GI variant needed in this frame: built here if the background hasn't started on it (not behind its queue), else its
+	 * build in progress is waited for.
+	 */
+	private static long giNow(boolean translucent, int bits) {
+		CompletableFuture<Long> f = giStart(translucent, bits);
+		java.util.concurrent.atomic.AtomicBoolean claim = GI_CLAIMS.get((translucent ? TRANSLUCENT : 0) | bits);
+		if (!f.isDone() && claim != null && claim.compareAndSet(false, true)) f.complete(compile(translucent, bits));
+		return f.join();
 	}
 
 	/** Variant (translucent, bits)'s library handle, built now if nobody has started it; 0 if it failed. */
@@ -323,9 +397,43 @@ public final class ShadeTerrain {
 		}
 	}
 
+	/**
+	 * (experimental path-traced GI) While tracing, a layout first met after the two prewarm rounds (the GI capture, mirror and
+	 * far-range layouts, or path tracing turned on late) was built only for the stage variant in use; a later lean switch
+	 * (rain, a torch in hand) then built it for its own variant in the frame that switched, about 150-450 ms each. Another
+	 * round in the background after such a layout appears, at most every 600 frames, builds them for every variant ahead of
+	 * that. Pipelines only: built and dropped, so no frame changes.
+	 */
+	private static MethodHandle shadeSeen;
+	private static int giSeenPrewarmed = -1;
+	private static long giPrewarmFrame;
+
+	private static void giPrewarmPipelines() {
+		if (shadeSeen == null || frames < 1200 || frames - giPrewarmFrame < 600) return;
+		int seen;
+		try {
+			seen = (int) shadeSeen.invokeExact();
+		} catch (Throwable t) {
+			return;
+		}
+		if (giSeenPrewarmed < 0) { // (the frame-1200 round covered what was met by then)
+			giSeenPrewarmed = seen;
+			return;
+		}
+		if (seen <= giSeenPrewarmed || PREWARM_LEFT.get() > 0) return;
+		giSeenPrewarmed = seen;
+		giPrewarmFrame = frames;
+		prewarmPipelines();
+	}
+
 	private static final java.util.concurrent.atomic.AtomicInteger PREWARM_LEFT = new java.util.concurrent.atomic.AtomicInteger(),
 		PREWARM_BUILT = new java.util.concurrent.atomic.AtomicInteger();
 	private static volatile long prewarmT0;
+
+	/** A round of the background prewarm below is still going (read-only; the path-traced frame budget waits for it). */
+	public static boolean prewarming() {
+		return PREWARM_LEFT.get() > 0;
+	}
 
 	/**
 	 * Every stage variant's pipelines for the layouts met so far, built in the background as each variant's library is ready

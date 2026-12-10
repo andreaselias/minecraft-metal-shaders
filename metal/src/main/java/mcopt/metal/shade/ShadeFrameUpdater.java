@@ -236,7 +236,7 @@ public final class ShadeFrameUpdater {
 		var lightmap = game.lightmapRenderState;
 		f.nightVision = lightmap.nightVisionEffectIntensity;
 		// (1.1) user.caveLight: the least light a place gets (caves; the game's Brightness option raises it too)
-		f.minAmbient = (0.0025f + 0.02f * lightmap.brightness) * Live.f(ShadeLook.U + "caveLight", 1f, 0f, 6f) + 0.25f * f.nightVision;
+		f.minAmbient = (0.0085f + 0.0175f * lightmap.brightness) * Live.f(ShadeLook.U + "caveLight", 1f, 0f, 6f) + 0.25f * f.nightVision;
 
 		if (!warnedOit && mc.gameRenderer.useImprovedTransparency()) {
 			warnedOit = true; // Sodium's OIT pipelines aren't shaded (M2): water and glass then keep vanilla's light
@@ -269,6 +269,12 @@ public final class ShadeFrameUpdater {
 			f.skyTime = f.gameTimeSeconds;
 		}
 		lastDimension = f.dimension;
+		if (mcopt.metal.shade.weather.ShadeWeather.ON) { // M3 weather: wetness, snow, wind, lightning, dry-biome factor (#107)
+			mcopt.metal.shade.weather.WeatherFrame.update(level, x, y, z, f.rain, f.thunder, f.dimension == ShadeFrame.DIM_OVERWORLD, Math.min(dt, 0.25f),
+				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
+		}
+		f.biomeDry = (f.dimension == ShadeFrame.DIM_OVERWORLD && mcopt.metal.shade.weather.ShadeWeather.ON)
+			? mcopt.metal.shade.weather.ShadeWeather.biomeDry() : 0f;
 		f.updateAtmosphere(Math.min(dt, 0.25f), snap);
 		if (snap) LOOK.snapExposure();
 		// M3 sky and dimensions (mcopt.shade.dims / aurora): Nether and End light, palettes and exposure; the aurora's state
@@ -277,10 +283,6 @@ public final class ShadeFrameUpdater {
 		}
 		ShadeShadows.beforePack(camera, f);
 		LOOK.update(f, moonPhaseIndex, dt); // grades f.sky.light: before f.pack
-		if (mcopt.metal.shade.weather.ShadeWeather.ON) { // M3 weather: wetness, snow, wind, lightning (ShadeLook.wet/wind/flash)
-			mcopt.metal.shade.weather.WeatherFrame.update(level, x, y, z, f.rain, f.thunder, f.dimension == ShadeFrame.DIM_OVERWORLD, Math.min(dt, 0.25f),
-				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
-		}
 
 		// (rainbow) the shower's memory and the bow (ShadeLook.user6): the rain that falls here, the sky's coverage as of last frame
 		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
@@ -315,6 +317,7 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(ShadeConfig.HDR && !ShadeBindings.fallback());
 		// M3 dynamic lights: this frame's lights into their ring slot, occupancy refresh, visibility volumes (before the world)
 		if (mcopt.metal.shade.light.DynLights.ON) mcopt.metal.shade.light.DynLights.frame(ShadeBindings.ctx(), enc, camera, level, partial, LOOK.caveLook() > 0f);
+		if (ShadeExperimental.PTGI) ShadePathGi.frame(ShadeBindings.ctx(), level, f); // (experimental path-traced GI)
 		ShadeLean.update(f.dimension, f.underwater); // M3.1: which lean terrain variant this frame's world pass draws with
 		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.frame(); // (v12) own terrain's shaded stage for it
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);

@@ -135,6 +135,10 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Waving foliage** (since 1.2.7): leaves, grass, flowers and crops move in the wind, and plants make way when you or
   an animal walk through them (**Shaders → Foliage**). Since 1.2.8 short grass and ferns sway everywhere again, and
   resource-pack plants sway too.
+- **Path-traced global illumination** (experimental): on Macs with hardware ray tracing. Turn on Shaders → Experimental → Experimental features
+  and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
+  to toggle it. The feature defaults to off.
+  [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,
   metal reflections and emissive pixels on near-terrain blocks. Enable a labPBR pack in Minecraft's Resource Packs, then
   **Shaders → Lighting → PBR (resource packs)** controls normals, specular and emission (0–200%). No change without a pack.
@@ -251,6 +255,7 @@ by Noah Dunnagan, so a star on his repo is a nice thank-you too.
   sixthsurge, from its MIT-licensed snapshot `26c2906e` (`LICENSES/MIT-Photon.txt`). Other techniques credited in
   `NOTICE` (SE Natural Bloom, MJP's Catmull-Rom, public papers). No code from Complementary, BSL or SEUS: those were only studied.
 - Distant Horizons is LGPL and is not included; install it separately.
+- **Community contributors:** huge thanks to [@andreaselias](https://github.com/andreaselias) (cave lighting, gem sparkles, moonlight reflections, glowing ores concept), [@HuthLiam](https://github.com/HuthLiam) (hardware path-traced GI), [@Psipheron](https://github.com/Psipheron) (volumetric fog, painterly sky, Fantasy preset), and [@Carmenpaca-droid](https://github.com/Carmenpaca-droid) (DH TAA & PBR foliage improvements, testing and feedback).
 - Shader code and the harness: Apache-2.0. Not affiliated with Mojang or Microsoft.
 
 Made by Gael Quintanilla, with Claude (Anthropic) writing most of the code.

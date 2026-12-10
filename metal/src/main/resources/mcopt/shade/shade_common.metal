@@ -510,10 +510,18 @@ static inline float3 shadeSkyLookup(float3 dir, texture2d<half> lut, sampler s, 
 
 // Air fog for lit terrain (pre-exposure): fade into the sky behind it (the LUT toward p), with vanilla's distances
 // (vanillaFog) plus a light aerial haze, so far terrain melts into the sky exactly where the sky meets the horizon.
+#ifdef MCOPT_GI
+static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f,
+                                  float hazeScale = 1.0, thread float *transmission = nullptr) {
+#else
 static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f, float hazeScale = 1.0) {
+#endif
 	float haze = (1.0 - exp(-length(p) * f.fogSky.z)) * f.fogSky.w;
 	if (hazeScale < 1.0) haze *= hazeScale;
 	float a = max(vanillaFog, haze) * (1.0 - f.fogColor.a);
+#ifdef MCOPT_GI
+	if (transmission != nullptr) *transmission = shadeDev(f, SHADE_DEV_NO_FOG_LUT) || a > 0.002 ? 1.0 - a : 1.0;
+#endif
 	if (shadeDev(f, SHADE_DEV_NO_FOG_LUT)) return mix(radiance, f.horizon[4].rgb, a);
 	return a > 0.002 ? mix(radiance, shadeSkyLookup(normalize(p), lut, s, f), a) : radiance; // near the camera: no lookup
 }
@@ -627,8 +635,8 @@ static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFra
 	float3 L = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), L);
 	if (nl <= 0.0) return half(1.0);
-	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
-	float3 dir = thin ? L * 1.5 : float3(n) * 0.75 + L * (0.5 + 0.75 * tanT); // offset per texel of world size
+	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
+	float3 dir = thin ? L * 1.5 : float3(n) * 1.15 + L * (0.4 + 0.35 * tanT); // offset per texel of world size
 	float texelUv = f.shadowParams.x;
 	float m0, m1;
 	float near = shadeShadowCascade(map, cmp, 0u, f.shadowViewProj[0], p, dir * f.cascadeSplits.z, texelUv, 0.75, m0);
@@ -718,8 +726,8 @@ static half shadeShadowSoft(depth2d_array<float> map, sampler cmp, constant Shad
 	float3 L = f.lightDirWorld.xyz;
 	float nl = dot(float3(n), L);
 	if (nl <= 0.0) return half(1.0);
-	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
-	float3 dir = float3(n) * 0.75 + L * (0.5 + 0.75 * tanT);
+	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
+	float3 dir = float3(n) * 1.15 + L * (0.4 + 0.35 * tanT);
 	float turn = shadeNoise(pixel, f.flags2.x);
 	// the far cascade only: its texels are ~4x the near one's, so a disc of a block or two spans a few texels (cache-friendly;
 	// the near cascade's detail is what the softening removes anyway). Points it doesn't cover keep shadeShadow.
