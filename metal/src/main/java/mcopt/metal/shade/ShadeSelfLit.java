@@ -25,16 +25,17 @@ import java.nio.ByteBuffer;
  * do the same over their life. The shade lighting model reads block light as the light of torches, an amber ten times redder
  * than blue, so a blue allay came out green, a pale vex yellow, the teal glow squid lime and its mint sparkles yellow.
  *
- * <p>ShadeSelfLitMixin (mobs) and ShadeGlowParticleMixin (glow particles) mark them in the spare low nibbles of the lightmap
+ * <p>ShadeSelfLitMixin (mobs) and ShadeGlowParticleMixin (glow particles) mark them in the low nibbles of the lightmap
  * coordinates: the sky coordinate gains a tag ({@link #TAG_SELF}; {@link #TAG_SQUID} + the glow squid's phase, +
  * {@link #SQUID_PHASES} while it is in water), the block coordinate keeps the renderer's level and gains the world's block
- * light where the mob stands. A path that does not know the tags (the game's lightmap lookup, a pipeline left unpatched)
- * therefore sees what it saw before.
+ * light where the mob stands. ShadeEntity strips both tags for the game's lightmap lookup. Tagged particles give up the
+ * fractional part of their smooth block light to store the world's level (ShadeGlowParticleMixin).
  * shade_selflit.metal has the shading: the world's light as for any mob, and the mob's own light added in its own colours,
  * or the glow squid's look. Its settings travel in four spare lanes of ShadeLook and two of ShadeFrame, read live:
  * <ul>
  * <li>{@code mcopt.shade.selfLit} (true) and {@code .gain} (1: as bright as under a white light of the torch's luminance);</li>
- * <li>{@code mcopt.shade.glowSquid} (true; false: a self-lit mob like the others) with {@code .opacity} (0.6: how much its body
+ * <li>{@code mcopt.shade.glowSquid} (false: a self-lit mob like the others; read at startup, {@link #SQUID_ON}: off, no squid code
+ * is compiled ({@code SHADE_GLOW_SQUID}), no lane is packed and its model keeps the game's pipeline) with {@code .opacity} (0.6: how much its body
  * hides where its own light is what one sees of it, in the dark) and {@code .dayOpacity} (0.6: the same under the world's
  * light; 1 = solid there. With both at 1 the squid is drawn through the cutout pipeline, as before), {@code .body} (0.3) and
  * {@code .spots} (0.7), the glow of the body and of its light points, {@code .iridescence} (0.85; 0 = the texture's own teal),
@@ -59,6 +60,8 @@ import java.nio.ByteBuffer;
  */
 public final class ShadeSelfLit {
 	public static final String KEY = "mcopt.shade.selfLit", SQUID = "mcopt.shade.glowSquid";
+	/** The glow squid's look is on (mcopt.shade.glowSquid, default off, read at startup: it changes the compiled shaders). */
+	public static final boolean SQUID_ON = Boolean.getBoolean(SQUID);
 	/** The looks' defaults: the settings screen's "Mobs" page (ShadeOptions) shows these same numbers. */
 	public static final float GAIN = 1f, OPACITY = 0.6f, DAY_OPACITY = 0.6f, BODY = 0.3f, SPOTS = 0.7f, IRIDESCENCE = 0.85f, MAGENTA = 0.5f,
 		GREEN = 0.5f, PULSE = 0.6f, WAVE = 0.5f, RIM = 0.6f, SPEED = 1f, BLUR = 0.6f;
@@ -79,9 +82,14 @@ public final class ShadeSelfLit {
 		return Live.b(KEY, true);
 	}
 
-	/** The glow squid's own look (default on; off: a self-lit mob like the others). */
+	/** The glow squid's own look (default off; off: a self-lit mob like the others). Fixed at startup: {@link #SQUID_ON}. */
 	public static boolean squid() {
-		return Live.b(SQUID, true);
+		return SQUID_ON;
+	}
+
+	/** What the entity shaders' library is compiled with: the glow squid's look, when it is on (shade_selflit.metal). */
+	public static String defines() {
+		return SQUID_ON ? "#define SHADE_GLOW_SQUID\n" : "";
 	}
 
 	/** How much of what is behind the glow squid's body it hides in the dark, where its own light dominates: 1 = solid. */
@@ -109,6 +117,15 @@ public final class ShadeSelfLit {
 		return TAG_SQUID + Math.floorMod(entityId, SQUID_PHASES) + (inWater ? SQUID_PHASES : 0);
 	}
 
+	/**
+	 * The glow squid's packed light while it is dark after a hit (darkTicks above 0): its renderer then asks for the brighter of
+	 * its fading level and the world's, so beside a block of light 15 it asked for 15, which shade_selflit.metal reads as its
+	 * lights being on. Capped at 14 there: its own light stays out until the dark ticks run out.
+	 */
+	public static int squidDark(int packed, int darkTicks) {
+		return darkTicks > 0 && (packed & 0xFFFF) >> 4 >= 15 ? packed & ~0xFFFF | 14 << 4 : packed;
+	}
+
 	/** How strongly the light a glow squid casts around it breathes with its body (DynLights), 1 = steady. */
 	public static float squidCast(int entityId) {
 		if (!squid()) return 1f;
@@ -131,6 +148,7 @@ public final class ShadeSelfLit {
 	 * mcopt.shade.glowSquid.time pins it at (a still for pictures).
 	 */
 	static double advance(double clock, float dt) {
+		if (!SQUID_ON) return 0.0;
 		float pinned = Live.f(SQUID + ".time", -1f);
 		return pinned >= 0f ? pinned : (clock + dt * Live.f(SQUID + ".speed", SPEED, 0f, 8f)) % 16384.0;
 	}
@@ -143,6 +161,7 @@ public final class ShadeSelfLit {
 	 * rock, which blending shows right: painted there, a squid above the eye was solid and one at eye level clear.
 	 */
 	static void packFrame(ByteBuffer b) {
+		if (!SQUID_ON) return; // (the lanes stay 0)
 		b.putFloat(ShadeFrame.AMBIENT_TOWARD + 12,
 			pack3(Live.f(SQUID + ".green", GREEN, 0f, 1f), squidDayOpacity(), Live.f(SQUID + ".blur", BLUR, 0f, 1f)));
 		b.putFloat(ShadeFrame.AMBIENT_AWAY + 12, Live.b(SQUID + ".openSky", true) ? pack3(1f, 0f, 0f) : 0f);
@@ -150,18 +169,20 @@ public final class ShadeSelfLit {
 
 	/** This frame's lanes of ShadeLook (b = its bytes, now = the animation's clock). */
 	static void pack(ByteBuffer b, double now) {
-		boolean squid = squid();
-		clock = now;
-		b.putFloat(ShadeLook.RAINBOW + 12, (float) now);
-		// x the body's glow / 2, y the light points' glow / 4, z the body's opacity (never 0: the lane is the squid's switch)
-		b.putFloat(ShadeLook.GRADE_OUT + 28,
-			squid ? pack3(Live.f(SQUID + ".body", BODY, 0f, 2f) / 2f, Live.f(SQUID + ".spots", SPOTS, 0f, 4f) / 4f, squidOpacity()) : 0f);
-		// x the iridescence (0 = the texture's own teal), y how deep the lights pulse, z the band of light running along the body
-		b.putFloat(ShadeLook.GRADE_OUT + 44, squid ? pack3(Live.f(SQUID + ".iridescence", IRIDESCENCE, 0f, 1f),
-			Live.f(SQUID + ".pulse", PULSE, 0f, 1f), Live.f(SQUID + ".wave", WAVE, 0f, 1f)) : 0f);
-		// x how much of the body the magenta patches take (0.5 = the look as designed; the green ones: packFrame), y the self-lit
-		// mobs' light / 4, z the glow of the body's outline
-		b.putFloat(ShadeLook.GRADE_IN_INV + 44, pack3(Live.f(SQUID + ".magenta", MAGENTA, 0f, 1f),
-			self() ? Live.f(KEY + ".gain", GAIN, 0.02f, 4f) / 4f : 0f, Live.f(SQUID + ".rim", RIM, 0f, 1f)));
+		float magenta = 0f, rim = 0f;
+		if (SQUID_ON) { // ShadeLook.pack already zeroed the three squid-only lanes.
+			clock = now;
+			b.putFloat(ShadeLook.RAINBOW + 12, (float) now);
+			// x the body's glow / 2, y the light points' glow / 4, z the body's opacity (never 0: the lane is the squid's switch)
+			b.putFloat(ShadeLook.GRADE_OUT + 28,
+				pack3(Live.f(SQUID + ".body", BODY, 0f, 2f) / 2f, Live.f(SQUID + ".spots", SPOTS, 0f, 4f) / 4f, squidOpacity()));
+			// x the iridescence (0 = the texture's own teal), y how deep the lights pulse, z the band of light running along the body
+			b.putFloat(ShadeLook.GRADE_OUT + 44, pack3(Live.f(SQUID + ".iridescence", IRIDESCENCE, 0f, 1f),
+				Live.f(SQUID + ".pulse", PULSE, 0f, 1f), Live.f(SQUID + ".wave", WAVE, 0f, 1f)));
+			magenta = Live.f(SQUID + ".magenta", MAGENTA, 0f, 1f);
+			rim = Live.f(SQUID + ".rim", RIM, 0f, 1f);
+		}
+		// Shared with all self-lit mobs: x magenta coverage, y self-lit gain / 4, z rim glow.
+		b.putFloat(ShadeLook.GRADE_IN_INV + 44, pack3(magenta, self() ? Live.f(KEY + ".gain", GAIN, 0.02f, 4f) / 4f : 0f, rim));
 	}
 }
