@@ -19,6 +19,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import mcopt.metal.shade.ShadeBindings;
+import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.dh.ShadeDh;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
@@ -406,11 +409,15 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	/** Packs the pipeline layout into the int array mc_pipeline_new reads (see mcmetal.m); no vertex input for shaders that pull their own. */
 	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput) {
-		return describe(stack, info, hasDepth, vertexInput, null, false);
+		return describe(stack, info, hasDepth, vertexInput, null, false, false);
 	}
 
-	/** colorFormats: MTLPixelFormat per color target in place of the pipeline's own (with optional GI guides or DH view depth), or null to keep them. */
-	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats, boolean writeExtra) {
+	/**
+	 * colorFormats: MTLPixelFormat per color target in place of the pipeline's own (with optional GI guides, DH view depth
+	 * and particle mask), or null to keep them.
+	 */
+	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats, boolean writeExtra,
+		boolean writeParticles) {
 		int targetCount = colorFormats != null ? colorFormats.length : info.colorTargetStates().size();
 		IntBuffer d = stack.mallocInt(5 + info.vertexBuffers().size() * 3 + info.attribBindings().size() * 4 + targetCount * 9);
 		List<CreateInfo.VertexBuffer> buffers = vertexInput ? info.vertexBuffers() : List.of();
@@ -443,8 +450,14 @@ final class MetalPipeline implements BackendRenderPipeline {
 		// World pipelines (sky, particles, entities) share the render pass with terrain. Metal requires
 		// their PSOs to describe every attachment, even where these fragment shaders write nothing.
 		while (target < targetCount) {
-			d.put(colorFormats[target++]).put(writeExtra ? 15 : 0);
-			d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
+			int format = colorFormats[target++];
+			if (format == ShadeRender.R8 && writeParticles) {
+				// Red only, MTLBlendOperationMax: a faint particle over a solid one cannot erase its coverage.
+				d.put(format).put(8).put(new int[] {1, 1, 1, 4, 1, 1, 4});
+			} else {
+				d.put(format).put(writeExtra && format != ShadeRender.R8 ? 15 : 0);
+				d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
+			}
 		}
 		d.put(hasDepth ? MetalConst.pixelFormat(com.mojang.renderpearl.api.GpuFormat.D32_FLOAT) : 0);
 		d.put(MetalConst.topologyClass(info.primitiveTopology()));
@@ -612,7 +625,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 				writeExtra = depth && depthState != null && primary != null
 					&& (depthState.writeDepth() && primary.blendFunction().isEmpty() || mcopt.metal.shade.ShadeEntity.blendsGiGuides(fsrc));
 			}
-			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled, MetalHooks.pixelFormats(colorFormats), writeExtra), err, 4096);
+			boolean writeParticles = ShadeBindings.ON && ShadeMsl.particleFormats(colorFormats) && ShadeMsl.writesParticleMask(fsrc);
+			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled,
+				MetalHooks.pixelFormats(colorFormats), writeExtra, writeParticles), err, 4096);
 			if (pso == 0) throw new IllegalStateException(this.name + " variant " + key + ": " + MemoryUtil.memUTF8(err));
 		} finally {
 			if (vlib != 0) Native.release(vlib);
@@ -641,6 +656,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 			return 0;
 		}
 		if (dh && ShadeDh.OPAQUE.equals(this.name) && !this.registryFragment) ShadeDh.disableAo();
+		// Count a possible writer on bind, including cache hits. variant() also runs on prewarm workers.
+		if (ShadeBindings.ON && ShadeMsl.particleFormats(formats) && ShadeMsl.particlePipeline(this.name))
+			mcopt.metal.shade.ShadePost.particlePipelineBound();
 		try {
 			return this.variant(formats, depth, false);
 		} catch (RuntimeException e) {
@@ -667,6 +685,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private boolean acceptsFormats(int[] formats) {
 		return formats.length == this.colorTargets
 			|| this.colorTargets == 1 && formats.length == 2 && ShadeDh.aoTarget(formats)
+			|| ShadeBindings.ON && this.colorTargets == 1 && ShadeMsl.particleFormats(formats)
 			|| mcopt.metal.shade.ShadeExperimental.PTGI && this.colorTargets == 1 && mcopt.metal.shade.ShadePixelGi.captureFormats(formats);
 	}
 
