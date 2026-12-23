@@ -187,15 +187,30 @@ struct ShadeFinalParams { float4 p; float4 q; float4 v; float4 r; float4 x; floa
 // (v12-opt) LEAN: the four neighbours by nearest samples at immediate texel offsets, clamped to the edge by the sampler (the same
 // texels as the clamped reads, without their address maths: -0.02..-0.04 ms at 3024x1964, the same image)
 template <bool LEAN = false>
-static inline half3 shadeSharpen(texture2d<half> img, uint2 px, half3 m, half amount) {
+static inline half3 shadeSharpen(texture2d<half> img, uint2 px, half3 m, half amount, bool quadShare = false) {
 	half3 n, s, e, w;
 	if (LEAN) {
+		// Unconditional quad exchanges keep control flow uniform across all 4 lanes; interior quads reuse 2 of 4 neighbors (5 -> 3 reads).
+		half3 hPeer = quad_shuffle_xor(m, 1);
+		half3 vPeer = quad_shuffle_xor(m, 2);
 		constexpr sampler pxs(coord::pixel, filter::nearest, address::clamp_to_edge);
 		float2 cc = float2(px) + 0.5;
-		n = img.sample(pxs, cc, int2(0, 1)).rgb;
-		s = img.sample(pxs, cc, int2(0, -1)).rgb;
-		e = img.sample(pxs, cc, int2(1, 0)).rgb;
-		w = img.sample(pxs, cc, int2(-1, 0)).rgb;
+		uint iw = img.get_width(), ih = img.get_height();
+		if (quadShare && px.x > 0u && px.y > 0u && (px.x | 1u) < iw && (px.y | 1u) < ih) {
+			bool rx = (px.x & 1u) != 0u;
+			bool by = (px.y & 1u) != 0u;
+			half3 hOuter = img.sample(pxs, cc + float2(rx ? 1.0 : -1.0, 0.0)).rgb;
+			half3 vOuter = img.sample(pxs, cc + float2(0.0, by ? 1.0 : -1.0)).rgb;
+			w = rx ? hPeer : hOuter;
+			e = rx ? hOuter : hPeer;
+			s = by ? vPeer : vOuter;
+			n = by ? vOuter : vPeer;
+		} else {
+			n = img.sample(pxs, cc, int2(0, 1)).rgb;
+			s = img.sample(pxs, cc, int2(0, -1)).rgb;
+			e = img.sample(pxs, cc, int2(1, 0)).rgb;
+			w = img.sample(pxs, cc, int2(-1, 0)).rgb;
+		}
 	} else {
 		int2 c = int2(px), last = int2(img.get_width(), img.get_height()) - 1;
 		n = img.read(uint2(min(c + int2(0, 1), last))).rgb;
@@ -589,7 +604,8 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 			half lit = saturate((y - 0.015h) * 40.0h) * saturate((0.5h - y) * 4.0h);
 			amount = saturate(amount * (1.0h + 0.5h * half(L.dt.z) * lit));
 		}
-		c0 = shadeSharpen<LEAN>(scene, sp, c0, amount);
+		bool noShift = !(dims && (L.tier.y & SHADE_FEATURE_SHIMMER) != 0 && shadeDimKind(L) == 1);
+		c0 = shadeSharpen<LEAN>(scene, sp, c0, amount, noShift);
 	}
 	float3 c = float3(c0);
 	float3 T = float3(1.0);
@@ -902,7 +918,7 @@ static inline float4 shadeFinalSdr(ShadeFsOut in, texture2d<half> scene, texture
                                    texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
-	return float4(shadeFinalEncode<LEAN>(shadeDisplay(c, L), in.position, P, L, lum), 1.0);
+	return float4(shadeFinalEncode<LEAN>(shadeDisplayFinal(c, L), in.position, P, L, lum), 1.0);
 }
 
 fragment float4 shade_final(SHADE_FINAL_ARGS) { return shadeFinalSdr<false>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, skyLut, lutS); }
@@ -922,7 +938,7 @@ static inline ShadeFinalXdrOut shadeFinalXdr(ShadeFsOut in, texture2d<half> scen
                                              texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
-	float3 y = shadeDisplay(c, L);
+	float3 y = shadeDisplayFinal(c, L);
 	// (FT2.8, audit idx 39) only above the knee with a peak over SDR white: elsewhere h, boost and the excess are 0
 	float lc = shadeLuma(c), h = 0.0, boost = 0.0;
 	float3 excess = float3(0.0);
@@ -941,14 +957,19 @@ static inline ShadeFinalXdrOut shadeFinalXdr(ShadeFsOut in, texture2d<half> scen
 // Full-scene HDR uses a separate display curve; the SDR curve and its inverse stay
 // unchanged for screenshots, vanilla passes and the Distant Horizons bridge.
 // P.x = (2, peak, curve b, curve beta); P.a.w = scene exposure multiplier.
-static inline float3 shadeFullHdr(float3 scene, constant ShadeLook &L, constant ShadeFinalParams &P) {
-	float3 c = max(shadeRows(L.gradeIn, max(scene * P.a.w, 0.0)), 0.0);
-	c = shadeLottes(c, float4(L.tonemap.xy, P.x.zw));
+static inline float3 shadeFullHdrFromGraded(float3 scene, float3 c0, constant ShadeLook &L, constant ShadeFinalParams &P) {
+	float3 c = shadeLottes(c0, float4(L.tonemap.xy, P.x.zw));
 	float3 y = max(shadeRows(L.gradeOut, c), 0.0);
 	y = max(y * L.grade3.rgb + L.grade2.rgb, 0.0);
+	y = shadeHueKeep(c0, y, L.lookEm.y, P.x.y, scene); // (grade.hueKeep) scales with peak cap in full-HDR
 	y = shadeBlackFloor(y, L.grade2.w);
 	// Hue-preserving peak bound after grading; never independently clip colour channels.
 	return y / max(1.0, max(max(y.r, y.g), y.b) / P.x.y);
+}
+
+static inline float3 shadeFullHdr(float3 scene, constant ShadeLook &L, constant ShadeFinalParams &P) {
+	float3 c0 = max(shadeRows(L.gradeIn, max(scene * P.a.w, 0.0)), 0.0);
+	return shadeFullHdrFromGraded(scene, c0, L, P);
 }
 
 template <bool DIMS, bool LEAN = false>
@@ -959,11 +980,13 @@ static inline ShadeFinalXdrOut shadeFinalHdr(ShadeFsOut in, texture2d<half> scen
                                              texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
+	float3 c0 = max(shadeRows(L.gradeIn, max(c, 0.0)), 0.0); // shared across SDR + full-HDR (saves 2x 3x3 gradeIn)
+	float3 ySdr = shadeHueKeep(c0, shadeDisplayCore(c0, L), L.lookEm.y, 1.0, c);
 	ShadeFinalXdrOut o;
 	// Compatibility image, with alpha reserved for subsequent hand/HUD coverage.
-	o.sdr = float4(shadeFinalEncode<LEAN>(shadeDisplay(c, L), in.position, P, L, lum), 0.0);
+	o.sdr = float4(shadeFinalEncode<LEAN>(ySdr, in.position, P, L, lum), 0.0);
 	// Unlike the highlights mode, this is the complete display-linear world image.
-	o.excess = half4(half3(shadeFullHdr(c, L, P)), 1.0h);
+	o.excess = half4(half3(shadeFullHdrFromGraded(c, c0 * P.a.w, L, P)), 1.0h);
 	return o;
 }
 
