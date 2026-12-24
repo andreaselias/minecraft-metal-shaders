@@ -55,12 +55,19 @@ public final class ShadeDh {
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
 	public static final String OPAQUE = "distanthorizons:opaque_terrain";
-	public static final List<String> PIPELINES = List.of(OPAQUE, "distanthorizons:transparent_terrain");
+	public static final String WATER = "distanthorizons:transparent_terrain";
+	public static final List<String> PIPELINES = List.of(OPAQUE, WATER);
 
 	// Both terrain passes have the same label. Only the opaque registry fragment writes the second target.
 	public static final int AO_DEPTH = ShadeRender.R32F | (1 << MetalHooks.TAG_SHIFT);
 	// Distinct PSO keys for the two readers. MetalHooks strips both tags before pipeline creation.
 	public static final int SSGI_DEPTH = ShadeRender.R32F | (2 << MetalHooks.TAG_SHIFT);
+	/**
+	 * On the far sea's first target: its variant with the stars' share (SHADE_WATER_STARS, mcopt.shade.water.starRefl below 100), drawn
+	 * only while there are stars (ShadeWater.starsNow). With that code in the one stage
+	 * the LODs' draws cost 6.71 ms over a sea by day against 5.61 (docs/dev/WATER.md).
+	 */
+	public static final int STARS = 4 << MetalHooks.TAG_SHIFT;
 	private static volatile boolean aoFailed;
 
 	public static boolean aoAvailable() {
@@ -73,7 +80,7 @@ public final class ShadeDh {
 	}
 
 	public static boolean aoTarget(int[] formats) {
-		return formats.length == 2 && formats[0] == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
+		return formats.length == 2 && (formats[0] & ~STARS) == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
 	}
 
 	/** Keep the PSO write mask and the fragment's SHADE_AO define in lockstep. */

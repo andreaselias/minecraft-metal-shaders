@@ -39,7 +39,7 @@ for layout in dh33 dh34; do
 			PIPECHECK_DH_AO=1 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
 		done
 	done
-	for fs in "$v" "${v}_water"; do
+	for fs in "$v" "${v}_water" "${v}_water_stars"; do
 		PIPECHECK_DH_AO=0 ./pipecheck "$layout" "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
 		for vs in "$v" "${v}_jitter"; do
 			./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
