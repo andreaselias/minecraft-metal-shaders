@@ -30,6 +30,7 @@ import mcopt.metal.MetalBridge;
 import mcopt.metal.shade.GiWarmUp;
 import mcopt.metal.shade.Shade;
 import mcopt.metal.shade.ShadeConfig;
+import mcopt.metal.shade.ShadeFrame;
 import mcopt.metal.shade.ShadeLean;
 import mcopt.metal.shade.ShadeMsl;
 import mcopt.metal.shade.ShadeRender;
@@ -90,6 +91,11 @@ public final class ShadeTerrain {
 	private static long frames;
 	private static double builtSeen;
 	private static boolean said, failedSaid, prewarmed;
+	private static int shadowPixel;
+
+	private static int shadowPixelBit() {
+		return ShadeFrame.shadowPixelSetting() != 0 ? ShadeMsl.SHADOW_PIXEL : 0;
+	}
 
 	private ShadeTerrain() {
 	}
@@ -147,13 +153,18 @@ public final class ShadeTerrain {
 		if (!prewarmed) prewarm();
 		int tag = ShadeLean.tag();
 		int pbr = mcopt.metal.shade.ShadePbr.active() ? ShadeMsl.PBR_MATERIALS : 0;
-		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr, translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr;
+		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr | shadowPixel;
+		int translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr | shadowPixel;
 		// (1.2.9, issue #68) the water settings that are off: their code compiled out, once that variant (library and pipelines) is
 		// ready in the background; until then the variant without (the same image, the settings' uniforms skip that code)
+		boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
+		if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.ShadeWater.starsNow()) {
+			int want = translucentBits | ShadeMsl.WATER_STARS;
+			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
+		}
 		int woff = ShadeLean.waterOff();
 		if (woff != 0 && (translucentBits & ShadeMsl.LEAN_ABOVE) != 0) {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
-			boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
 			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
 		}
 		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
@@ -165,13 +176,31 @@ public final class ShadeTerrain {
 		} else if (aoBits != 0 && variantReady(false, opaqueBits | aoBits)) {
 			opaqueBits |= aoBits;
 		}
+		// Switch both layers together after a live toggle. The old stage already honours a zero grid.
+		int pixel = shadowPixelBit();
+		if (pixel != shadowPixel) {
+			int o = opaqueBits ^ ShadeMsl.SHADOW_PIXEL, t = translucentBits ^ ShadeMsl.SHADOW_PIXEL;
+			boolean ready = variantReady(false, o) & variantReady(true, t);
+			// The water-off check above also needs the raster library while tracing.
+			if (gi && (t >>> ShadeMsl.WOFF_SHIFT) != 0) ready &= variantReady(true, t & ~ShadeMsl.GI);
+			if (ready) {
+				shadowPixel = pixel;
+				opaqueBits = o;
+				translucentBits = t;
+				// (the other variants met so far with the new bit, in the background: else each was compiled, and its pipelines built,
+				// in the frame that first needed it: a torch in the hand, rain, going under water)
+				for (int k : new ArrayList<>(LIBRARIES.keySet()))
+					if ((k & ShadeMsl.GI) == 0 && (k & ShadeMsl.SHADOW_PIXEL) != pixel) variantReady((k & TRANSLUCENT) != 0, k & ~TRANSLUCENT ^ ShadeMsl.SHADOW_PIXEL);
+			}
+		}
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
-		// Native shadeFs must stay nonnegative. Bit 7 of the opaque byte is unused (NOFALLS is translucent only).
-		int key = (opaqueBits & 255) | ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
+		// Native shadeFs must stay nonnegative. Bits 6 and 7 of the opaque byte are unused (LEAN_DEV and NOFALLS are translucent
+		// only): 6 is the translucent stage's stars, 7 the opaque one's SSGI (mcown.m ownStageShadeKey).
+		int key = stageTag(opaqueBits) | ((translucentBits & ShadeMsl.WATER_STARS) != 0 ? 1 << 6 : 0) | ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
 			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
@@ -239,11 +268,16 @@ public final class ShadeTerrain {
 		return d > 0f ? Math.max(d, 32f) : 0f;
 	}
 
+	// Bit 3 in each native stage byte is free on terrain (LEAN_NOAURORA is sky only).
+	private static int stageTag(int bits) {
+		return (bits & 255) | ((bits & ShadeMsl.SHADOW_PIXEL) != 0 ? 1 << 3 : 0);
+	}
+
 	// The translucent byte in the pipeline key also selects own_vs' quad normals. Pass the same
 	// byte to prewarm: the library being prepared need not be this frame's variant.
 	private static int translucentTag(int bits) {
 		if (!mcopt.metal.shade.water.ShadeWater.MODULE) bits |= ShadeMsl.LEAN_NOFALLS;
-		return (bits & 255) << 8;
+		return stageTag(bits) << 8;
 	}
 
 	// Live variants that can wait for background compilation. A missing water-off stage keeps the full water
@@ -265,8 +299,9 @@ public final class ShadeTerrain {
 				if (lib == null || lib == 0) return; // (failed: the variant without stays)
 				Runnable task = () -> {
 					try {
-						int n = (int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(bits) : 0, ShadeConfig.HDR ? 1 : 0);
-						if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: " + (translucent ? "water-off" : "AO") + " variant " + Integer.toHexString(bits) + " ready (" + n + " pipelines)");
+						int hdrFlags = (ShadeConfig.HDR ? 1 : 0) | ((bits & ShadeMsl.GI) != 0 ? 2 : 0);
+						int n = (int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(bits) : 0, hdrFlags);
+						if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: " + (translucent ? "translucent" : "opaque") + " variant " + Integer.toHexString(bits) + " ready (" + n + " pipelines)");
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 					}
@@ -369,7 +404,8 @@ public final class ShadeTerrain {
 			// (no seed shipped)
 		}
 		List<int[]> rows = new ArrayList<>();
-		var kinds = new java.util.HashSet<Integer>();
+		// (the colour count too: with TAAU's particle mask the solid and cutout kinds come as 1 and as 2 colours)
+		var kinds = new java.util.HashSet<Long>();
 		int skipped = 0;
 		var lines = text.toString().lines().iterator();
 		while (lines.hasNext() && rows.size() < 64) {
@@ -383,10 +419,12 @@ public final class ShadeTerrain {
 				// only the colour format this session draws into: another's twins (and the prewarm rounds' pipelines for
 				// them, in every stage variant) only took compile time from the first traced frame (12 December 2026)
 				int kind = r[6] & ~0x80000;
-				if (r[0] != 1 || r[7] != 1 || (r[1] != 115 && r[1] != 92) || r[2] != 0 || r[3] != 0 || r[4] != 0 || r[5] != 252) continue;
+				// (also the scene with TAAU's particle mask beside it: 2 colours, the second R8Unorm = 10)
+				boolean colours = r[0] == 1 ? r[2] == 0 : r[0] == 2 && r[2] == 10;
+				if (!colours || r[7] != 1 || (r[1] != 115 && r[1] != 92) || r[3] != 0 || r[4] != 0 || r[5] != 252) continue;
 				if (kind != 0x40800 && kind != 0x40801 && kind != 0x40403 && kind != 0x40003) continue;
 				if (r[1] != ShadeConfig.HDR_FORMAT) skipped++;
-				else if (kinds.add(r[6])) rows.add(r); // only the draw kind can vary for this format
+				else if (kinds.add((long) r[0] << 32 | (r[6] & 0xffffffffL))) rows.add(r); // only the kind and the mask can vary here
 			} catch (NumberFormatException e) {
 				// (skipped)
 			}
@@ -624,6 +662,7 @@ public final class ShadeTerrain {
 	private static void prewarm() {
 		if (!ShadeRender.ready()) return; // (frame() tries again: no device to build with yet)
 		prewarmed = true;
+		shadowPixel = shadowPixelBit();
 		int tag = ShadeLean.tag();
 		List<int[]> sets = new ArrayList<>();
 		sets.add(new int[] {0, tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)});
@@ -649,17 +688,23 @@ public final class ShadeTerrain {
 			}
 			// (1.2.9) the player's water settings that are off (their variants, above water, no moving water near first)
 			int woff = mcopt.metal.shade.water.ShadeWater.ON ? mcopt.metal.shade.water.ShadeWater.offBits() : 0;
-			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) variantReady(true, ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT);
+			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0})
+				variantReady(true, shadowPixel | ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT);
+			// (the stars in the water: the night's variants, so that none is missing when the weather or a torch changes the tag)
+			if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.ShadeWater.starReflCode() != 0)
+				for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) for (int above : new int[] {ShadeMsl.LEAN_ABOVE, 0})
+					variantReady(true, shadowPixel | ShadeMsl.LEAN_OW | t << 1 | above | nf | ShadeMsl.WATER_STARS);
 		} else {
 			sets.add(new int[] {0, 0});
 			sets.add(new int[] {1, 0});
 		}
 		for (int[] v : sets) {
 			boolean translucent = v[0] == 1;
-			int key = (translucent ? TRANSLUCENT : 0) | v[1];
+			int bits = v[1] | shadowPixel;
+			int key = (translucent ? TRANSLUCENT : 0) | bits;
 			CompletableFuture<Long> mine = new CompletableFuture<>();
 			if (LIBRARIES.putIfAbsent(key, mine) != null) continue;
-			Runnable task = () -> mine.complete(compile(translucent, v[1]));
+			Runnable task = () -> mine.complete(compile(translucent, bits));
 			if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task); // (v12: on the shader pool when there is one)
 		}
 	}

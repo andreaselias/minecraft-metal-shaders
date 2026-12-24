@@ -131,7 +131,8 @@ public final class ShadePixelGi {
 	}
 
 	public static boolean captureFormats(int[] formats) {
-		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
+		return (formats.length == 4 || formats.length == 5 && formats[4] == ShadeRender.R8)
+			&& formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
 	}
 
 	private enum TraceScale {
@@ -531,6 +532,11 @@ public final class ShadePixelGi {
 		Native.SHAFTS.invokeExact(state, on ? 1 : 0, indoor);
 		if (on && indoor > 0) shaftsIndoorFrame = System.nanoTime();
 	}
+	/** Whether the light shafts with traced visibility are asked for (the volumetric light then keeps its march: ShadeVl). */
+	public static boolean tracedShafts() {
+		return Live.b(GiTestKey.SHAFTS, false);
+	}
+
 	/**
 	 * ShadeVl: the volumetric light keeps running its air march where the camera's sky light would switch it off, while the
 	 * light-shaft preview opens the air's sun indoors (it ran in the last quarter second).

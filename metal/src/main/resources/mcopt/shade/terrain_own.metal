@@ -54,6 +54,8 @@ constant bool SO_FLOATCOLOR = !SO_HALF && SO_VARY;
 constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 // the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
+// Solid and cutout share the same vertex function for depth ties. Only the cutout fragment needs this varying.
+constant bool SO_PLANT_STEP = SO_VARY && SO_CUTOUT_PASS;
 
 #ifdef MCOPT_GI
 // (path tracing's cutout pre-pass) The cutout's colour after its depth pre-pass (mcown.m OWN_K_CEQ, OwnFrag's cutoutPre): depth
@@ -131,6 +133,17 @@ struct SoGiReceiver {
 
 #endif
 // own/terrain.metal's VOut, the members this stage reads (names and types as own_vs writes them)
+// (TAA, mcopt.shade.taa.plantMotion) a waving plant's step on the screen since last frame (NDC x, y) as the scene's alpha: 25
+// levels an axis (-12..12), square-root steps up to 0.02 (about 14 px at 1440p; finer for slow ones), as an integer from 1024 to
+// 1648 (exact in RGBA16F; leaves are 2 + amplitude, ground cover 1.4375); a still blade is 1336. The top code is kept below 1706 so
+// that what blends over a plant later never reads as one: the block outline (0.4 + 0.6 x alpha) lands at 989 at most (with 31
+// levels, codes up to 2014, fast blades under the outline still decoded to a false step), and a translucent particle pulls it down
+// the same way. taa.metal taaPlantStep reads it back.
+static inline float soPlantAlpha(half2 s) {
+	float2 q = clamp(round(sign(float2(s)) * sqrt(min(abs(float2(s)) / 0.02, 1.0)) * 12.0), -12.0, 12.0) + 12.0;
+	return 1024.0 + q.x * 25.0 + q.y;
+}
+
 struct ShadeOwnIn {
 	float4 fragCoord [[position]];
 	float4 vertexColor [[function_constant(SO_FLOATCOLOR)]];
@@ -139,11 +152,12 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+	half2 plantStep [[function_constant(SO_PLANT_STEP)]];   // (TAA) a waving plant's step in NDC, or (1,0) on still ground cover
 #if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
 #ifdef SHADE_COLOR_LIGHT
-	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
+	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs); a: the weak share, or -1 on a coloured emitter
 #endif
 };
 
@@ -321,8 +335,13 @@ static inline __attribute__((always_inline)) float3 soOreEffects(float2 atlasPix
 #else
 #define SO_OTHER_ATTR __attribute__((always_inline))
 #endif
+#ifdef SHADE_SHADOW_PIXEL
+#define SO_SHADOW_POS shadowPos
+#else
+#define SO_SHADOW_POS p
+#endif
 static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
-	float4 texel, half3 albedo, half3 tint, float3 oreFx, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
+	float4 texel, half3 albedo, half3 tint, float3 oreFx, half skyLight, half blockLight, half shadow SHADE_PIXEL_PARAM, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
 	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half4 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -394,7 +413,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
-		half weak = lichen ? 0.0h : shadeCaveWeakBlend(skyLight, shadeColor.a, sl);
+		half weak = lichen ? 0.0h : saturate(shadeCaveWeakBlend(skyLight, shadeColor.a, sl)); // (a is -1 on a coloured emitter: 0)
 		// (mcopt.shade.light.ember) a plant's albedo under flame light outdoors (shade_m2.metal shadeEmberWeight), gated on
 		// blockLight > 0 so sunlit daylight grass/leaves pay zero cost (held flame light evaluates its own ember below only when active).
 		half ember = 0.0h;
@@ -452,43 +471,15 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			);
 #else
 #ifdef SHADE_AO
-		// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
-		uint packedScale = uint(sl.bounce.w);
-		half visibility = 1.0h, blockVisibility = 1.0h;
-#ifdef SHADE_SSGI
-		half4 bounceLight = 0.0h;
-#endif
-		if (packedScale != 0) {
-			float4 prev = sf.prevViewProj * float4(p, 1.0);
-			float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
-			float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
-			float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
-			float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
-			constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
-			half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
-#ifdef SHADE_SSGI
-				&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
-#endif
-				) {
-				// A power curve preserves the gradient into a crease. The signed colour correction
-				// and the torch it corrects must share exactly the same block-light attenuation.
-				visibility = pow(saturate(ao.r), half(sl.dimTint.y));
-				blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
-			}
-#ifdef SHADE_SSGI
-			half4 ssgiSample = sr.ssgiPrev.sample(aoLinear, q);
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
-				bounceLight = ssgiSample;
-#endif
-		}
+		ShadeAoLight aoLight = shadeAoLight(p, sf, sl, sr);
+		shadow *= aoLight.contact;
 #endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen
 #ifdef SHADE_AO
-			, visibility, blockVisibility
+			, aoLight.visibility, aoLight.blockVisibility
 #ifdef SHADE_SSGI
-			, bounceLight
+			, aoLight.bounceLight
 #endif
 #endif
 			, ember);
@@ -498,7 +489,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
 		float3 colored = float3(blockLight > 0.0h ? emberAlbedo : wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
 #ifdef SHADE_AO
-		colored *= float(blockVisibility);
+		colored *= float(aoLight.blockVisibility);
 #endif
 		if (lichen) colored *= float(shadeCaveLichenOrdinary(blockLight));
 		else if (weak > 0.0h) colored *= float(1.0h - weak);
@@ -726,7 +717,29 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Emissive light sources: incandescent blackbody lava, hot-core warm flames/lamps, and vibrant colored torches/lanterns.
 		float lightKeep = 1.0; // (look pass) the share of the light it gets an emitter keeps (lava.look, emissive.look)
-		if (blockLight > 0.42h && sl.user0.w > 0.0) {
+		// (mcopt.shade.fireflies) the firefly bush's glowing texels. Their quads carry the plant's own light here, not the
+		// light emission of 15 the game lit them with, torch amber (OwnQuads.put, ShadeFireflies.ownLight): a texel is lit as
+		// the leaf under it is (opaque there, in the same plane), toned down to a leaf's, with its glow over that. So it
+		// fades in and out over the leaf, beside a torch and by day as in the dark, and between two blinks it is not drawn.
+		bool firefly = SO_CUTOUT_PASS && shadeFireflyBushAt(uv, sl);
+		if (firefly) {
+			float lit = shadeFireflyLit(uv, p + sf.cameraFract.xyz + fmod(sf.cameraBlock.xyz, 1024.0), sf.time.y, sl);
+			float3 own = shadeFireflyGlow(float3(shadeToLinear(half3(texel.rgb))), sl) * (lit * sl.user0.w);
+			// (nothing to show, own 0: cut away already, beside shade_own_fs's alpha test)
+			// What the light the plant gets leaves on the texel, as much as on a leaf's (the glowing texels are near white,
+			// linear 0.9, the leaf's under them 0.04 to 0.1), in the firefly's hue: under the bush's own block light, or a
+			// torch's, the pale texel came up amber for a moment before its glow covered it.
+			lightKeep = 0.06;
+			float3 hue = shadeFireflyColour(sl);
+			radiance = hue * (dot(radiance, float3(0.2126, 0.7152, 0.0722)) * lightKeep / max(dot(hue, float3(0.2126, 0.7152, 0.0722)), 0.05)) + own;
+#ifdef SO_GI_RECEIVER
+			if (gi != nullptr) {
+				gi->albedo *= lightKeep;
+				gi->replaced *= lightKeep;
+			}
+#endif
+		}
+		if (blockLight > 0.42h && sl.user0.w > 0.0 && !firefly) {
 			float3 glow = float3(0.0);
 			if (blockLight > 0.92h && !SO_CUTOUT_PASS && (shadeInRect(uv, sl.lavaStill) || shadeInRect(uv, sl.lavaFlow))) {
 				if (shadeEmLook(sl, SHADE_EM_LAVA)) {
@@ -785,15 +798,18 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			}
 #ifdef SHADE_COLOR_LIGHT
 			if (glow.r == 0.0 && glow.g == 0.0 && glow.b == 0.0) {
-				if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12
-					&& texel.g > texel.r) { // cyan soul flames only: a nether portal's purple texels (r > g) glowed cyan-white
-					half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
-					float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
-					glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
-				} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
-					half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
-					float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
-					glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+				// a < 0: a quad of an emitter these two are for (own_vs), not a diamond block or ice one shines on (issue #179)
+				if (shadeColor.a < -0.5h) {
+					if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12
+						&& texel.g > texel.r) { // cyan soul flames only: a nether portal's purple texels (r > g) glowed cyan-white
+						half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
+						float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+						glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
+					} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+						half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
+						float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+						glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+					}
 				} else if (SO_CUTOUT_PASS && blockLight > 0.42h && shadeColor.r > shadeColor.g + 0.15h && texel.r > 0.78 && texel.r > texel.g + 0.28) {
 					half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel.rgb)));
 					float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);
@@ -817,7 +833,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		if (!dims && shadow > 0.0h && skyLight > 0.3h && sl.ssr.w > 0.5 && !shadeDev(sf, SHADE_DEV_WX_NO_TINT))
 			// (scaled as the sun it recolours was: at full strength under lava.look it took all the red out of lava's glow where
 			// the sun came through water, the lwater_noon dark-green cells)
-			radiance += lightKeep * shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint), thin, foliage, sf);
+			radiance += lightKeep * shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint SHADE_PIXEL_ARG), thin, foliage, sf);
 #endif
 #if defined(SHADE_LIGHTNING) && !defined(SHADE_LEAN_DRY)
 		if (!dims) radiance += shadeWxFlash(wetAlbedo, n, skyLight, sl); // ShadeLook.flash is the End flash in the End
@@ -945,7 +961,7 @@ static void soGlassMix(thread float3 &radiance, thread float &alpha, float3 trac
 #endif
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, thread half &shadowOut, bool water, float3 p, half3 n, float4 vertexColor,
-	half skyLight, half blockLight, half shadowSky, bool thin, bool foliage, bool dims, bool endLit, bool netherLit,
+	half skyLight, half blockLight, half shadowSky SHADE_PIXEL_PARAM, bool thin, bool foliage, bool dims, bool endLit, bool netherLit,
 	float3 dpx, float3 dpy, float2 uv, float2 pixelSize, float2 du, float2 dv, float2 pbrDu, float2 pbrDv, int useRgss, int debug, float ex, float2 fragXY, half4 shadeColor,
 	texture2d<float> atlas, sampler atlasSampler, depth2d_array<float> shadowMap, sampler shadowCompare,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
@@ -966,8 +982,11 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
 	alpha = color.a;
 	half3 albedo = debug == 3 ? half3(0.45h) : shadeToLinear(half3(texel.rgb) * half3(vertexColor.rgb));
+#ifdef SHADE_SHADOW_PIXEL
+	float3 shadowPos = pixelLocked ? shadeShadowCenter(p, n, sf) : p;
+#endif
 	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
-		: shadeShadow2(shadowMap, shadowCompare, sf, sl, p, n, thin || foliage, foliage, fragXY, shadowSky);
+		: shadeShadow2(shadowMap, shadowCompare, sf, sl, SO_SHADOW_POS, n, thin || foliage, foliage, fragXY, shadowSky SHADE_PIXEL_ARG);
 #ifdef MCOPT_HDR
 	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
@@ -1002,7 +1021,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	const bool pbr = false;
 #endif
 	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), float3(0.0, 0.0, 1.0),
-		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
+		skyLight, blockLight, shadow SHADE_PIXEL_ARG, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
 		, dl, dlIrr, dlDir
@@ -1144,8 +1163,13 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (1.2.7 candidate 7) a waving leaf's or vine's sway amplitude, carried above 1 in the colour's alpha by own_vs: back to 1 here
 	// (the cutout test and the albedo see the real colour), and out through this pass's alpha as 2 + it for the TAA (taa.metal)
 	float swayA = 0.0;
-	bool nonFoliageCutout = false;
-	if (SO_CUTOUT_PASS && vertexColor.a > 3.0) {
+	bool nonFoliageCutout = false, plantSway = false;
+	if (vertexColor.a > 4.5) {
+		// a waving plant (own_vs): out with its step on the screen since last frame for the TAA (taa.metal taaPlantStep), which
+		// follows the blade from there (mcopt.shade.taa.plantMotion)
+		vertexColor.a = 1.0;
+		plantSway = SO_CUTOUT_PASS;
+	} else if (SO_CUTOUT_PASS && vertexColor.a > 3.0) {
 		vertexColor.a = 1.0;
 		nonFoliageCutout = true;
 	} else if (vertexColor.a > 1.0005) {
@@ -1209,6 +1233,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		}
 	}
 	float4 color = texel * vertexColor;
+	// (mcopt.shade.fireflies) A firefly's texel with nothing to show is cut away here, beside the alpha test, and the leaf under it
+	// shows. Not in shadeOwnOther after the lighting: this GPU settles a pixel's depth at the last discard a shader may take, so a
+	// late one had every leaf and blade hidden behind another lit in full, +2.5 ms in a forest, with the key off too.
+	if (SO_CUTOUT_PASS && shadeFireflyBushAt(uv, sl)) {
+		float lit = shadeFireflyLit(uv, p + sf.cameraFract.xyz + fmod(sf.cameraBlock.xyz, 1024.0), sf.time.y, sl);
+		float3 own = shadeFireflyGlow(float3(shadeToLinear(half3(texel.rgb))), sl) * (lit * sl.user0.w);
+		if (own.r + own.g + own.b <= 0.0) discard_fragment();
+	}
 #ifdef SHADE_OWN_NONCE
 	if (in.fragCoord.x < -float(SHADE_OWN_NONCE)) discard_fragment(); // (dev: -Dmcopt.shade.terrain.nonce, a cold Metal cache)
 #endif
@@ -1299,6 +1331,13 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	bool endLit = sf.flags.x == SHADE_DIM_END, netherLit = sf.flags.x == SHADE_DIM_NETHER;
 #endif
+#ifdef SHADE_SHADOW_PIXEL
+	// Check the geometric normal before lighting's broad 0.9 axis snap can admit slopes.
+	// Keep foliage filtered throughout a sway. Rooted plants can tilt without a leaf's swayA mark.
+	bool pixelLocked = sf.horizon[0].w > 0.0 && !thin && !foliage
+		&& all(n == round(n)) && all(abs(nf - float3(n)) < 0.002);
+	float3 shadowPos = pixelLocked ? shadeShadowCenter(p, n, sf) : p;
+#endif
 	half shadowSky = endLit ? half(1.0) : skyLight;
 	float alpha = color.a;
 #ifdef SHADE_OWN_TRANSLUCENT
@@ -1323,6 +1362,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	if (waterFull) {
 #ifndef SHADE_PRICE_NOWSHADOW
 		shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
+#ifdef SHADE_SHADOW_PIXEL
+			: pixelLocked ? shadeShadow(shadowMap, shadowCompare, sf, shadowPos, n, false, true)
+#endif
 #ifdef SHADE_WOFF_WSHADOW
 			: shadeShadow(shadowMap, shadowCompare, sf, p, n, false);
 #elif defined(SHADE_WFAR_SHADOW)
@@ -1346,6 +1388,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	half shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
 #endif
+#ifdef SHADE_SHADOW_PIXEL
+		// Bypass both the rotating water disc and the far-water linear tap.
+		: waterFull && pixelLocked ? shadeShadow(shadowMap, shadowCompare, sf, shadowPos, n, false, true)
+#endif
 		// M3.4 (mcopt.shade.waterShadowSoft, ShadeLook.waterShadow.x, read every frame): up-facing water gets a soft-edged shadow
 #ifdef SHADE_WOFF_WSHADOW
 		: waterFull ? shadeShadow(shadowMap, shadowCompare, sf, p, n, false) // (1.2.9: Water shadow blur 0, the soft one compiled out)
@@ -1358,7 +1404,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		: waterFull ? (n.y > 0.5h && sl.waterShadow.x > 0.0 ? shadeShadowSoft(shadowMap, shadowCompare, sf, p, n, sl.waterShadow.x, in.fragCoord.xy, sl.waterShadow.z)
 		                                                    : shadeShadow(shadowMap, shadowCompare, sf, p, n, false))
 #endif
-		: shadeShadow2(shadowMap, shadowCompare, sf, sl, p, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky);
+		: shadeShadow2(shadowMap, shadowCompare, sf, sl, SO_SHADOW_POS, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky SHADE_PIXEL_ARG);
 #ifdef MCOPT_HDR
 	// M3: the volumetric clouds' shadows (shade_clouds.metal; 1 when they are off); overworld only (only where the sun or moon
 	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
@@ -1371,8 +1417,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		underwater = soUnderwater(p, n, waterColumns, columnsOrigin, sf);
 		if (underwater > 0.0) {
 			float3 l = sf.lightDirWorld.xyz, lw = soRefractedSun(l);
-			float3 pSun = p + lw * (underwater / max(lw.y, 1e-3)) - l * (underwater / max(l.y, 1e-3));
-			shadow = shadeShadow2(shadowMap, shadowCompare, sf, sl, pSun, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky);
+			// (pixel lock) the receiver is snapped first and shifted after: the shift is the same across a flat floor, so
+			// each floor texel keeps one lookup and the cells stay on its texels as the sun moves
+			float3 pSun = SO_SHADOW_POS + lw * (underwater / max(lw.y, 1e-3)) - l * (underwater / max(l.y, 1e-3));
+			shadow = shadeShadow2(shadowMap, shadowCompare, sf, sl, pSun, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky SHADE_PIXEL_ARG);
 #ifdef MCOPT_HDR
 			if (shadow > 0.0h) shadow *= half(shadeCloudShadow(pSun, sl, sr.cloudShadow));
 #endif
@@ -1507,6 +1555,17 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		}
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit: skip shadeLit2 + dynlights when looking up from underwater!
+		// The water's shadeLit2 is inlined at this call alone. shadeLit2 has several callers in this shader, so the compiler
+		// keeps it as one out-of-line function, and entering and leaving that call cost a water pixel more than the lighting
+		// itself (as soOreEffects found). Inlined: a lake 30.2 ms instead of 34.3, a sea view 34.2 instead of 38.6 (M1 Max,
+		// 3840x2036 at TAAU 0.8, noon, frame interval, in-run A/B with -Dmcopt.shade.leanDev=SHADE_PRICE_LITCALL, which
+		// restores the call). The picture is the same within frame noise. The statement attribute leaves the other callers
+		// as they were.
+#ifdef SHADE_PRICE_LITCALL
+#define SHADE_WATER_LIT_INLINE
+#else
+#define SHADE_WATER_LIT_INLINE [[clang::always_inline]]
+#endif
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
 #ifdef SHADE_COLOR_LIGHT
@@ -1522,10 +1581,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (translucentGiEnabled && !underBelow && traced.w > 0.0 && giTranslucentAll(translucentGi)) {
 			waterTraced = giTranslucentLight(translucentGi, sl.giScene.xyz, p + float3(0.0, 0.5, 0.0), float3(0.0, 1.0, 0.0));
 		}
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
+		SHADE_WATER_LIT_INLINE wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
 		                                              waterTraced.w > 0.0 ? &waterReplaced : nullptr, sl.giControl.w > 0.5);
 #else
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
+		SHADE_WATER_LIT_INLINE wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
 #endif
 #if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
 		if (endLit && !underBelow) wi.lit += shadeLitDimsExtra(half3(1.0h), up, shadow, false, false, p, sf, sl);
@@ -1604,7 +1663,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 	{
-	radiance = shadeOwnOtherFull(alpha, shadow, water, p, n, vertexColor, skyLight, blockLight, shadowSky, thin, foliage, dims, endLit, netherLit,
+	radiance = shadeOwnOtherFull(alpha, shadow, water, p, n, vertexColor, skyLight, blockLight, shadowSky SHADE_PIXEL_ARG, thin, foliage, dims, endLit, netherLit,
 		dpx, dpy, uv, pixelSize, du, dv, pbrDu, pbrDv, g.UseRgss, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
@@ -1659,7 +1718,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		false,
 #endif
 		texel, albedo, half3(vertexColor.rgb),
-		oreFx, skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
+		oreFx, skyLight, blockLight, shadow SHADE_PIXEL_ARG, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
 #else
@@ -1756,12 +1815,24 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (depthCopy.read(px) == 0.0) {
 			half4 lod = sceneCopy.read(px);
 			if (lod.a < 0.0h) {
-				radiance = float3(lod.rgb) / max(ex, 1e-6);
+				float3 far = float3(lod.rgb) / max(ex, 1e-6);
 				if (shadeFeature(sl, SHADE_FEATURE_HAZE) && sf.fogColor.a < 0.5) {
 					float3 T;
 					float3 S = shadeHazeInscatter(p, sf, sl, 1.0, T);
-					radiance = max(radiance - S, 0.0) / max(T, 0.01);
+					far = max(far - S, 0.0) / max(T, 0.01);
 				}
+				// DH's own water lies on this same surface and is taken whole. A surface behind it is the bed or an underwater
+				// wall: it shows through as much water as a bed of the near mesh would (shadeWaterAbove's path), or it stood
+				// dry and sharp in the water's place. In mode 2 the alpha is -1 / distance, never nearer than 16 blocks. The
+				// slack is half a step of that code and the two meshes' surface heights. Mode 1 has no distance.
+				float3 keep = float3(1.0);
+				if (sl.waterShadow.y > 1.5) {
+					float d = length(p), down = abs(p.y) / max(d, 1e-3);
+					float slack = d * sqrt(d) / 508.0 + 0.15 / max(down, 0.15 / max(d, 0.15));
+					float path = max(-1.0 / min(float(lod.a), -1e-5) - max(d, 16.0) - slack, 0.0);
+					keep = float3(exp(-shadeWaterExtinction(tint, &sl) * half(min(path * (1.0 + down), 512.0))));
+				}
+				radiance = mix(radiance, far, keep);
 			}
 		}
 	}
@@ -1775,8 +1846,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		float3 tint1 = sf.flags.z == 0 ? float3(1.0, 0.3, 0.3) : d < sf.cascadeSplits.x ? float3(0.4, 1.0, 0.4) : d < sf.cascadeSplits.y ? float3(0.4, 0.6, 1.0) : float3(1.0);
 		rgb = shadeVanillaOut(tint1 * (0.25 + 0.75 * float(shadow)), sl);
 	}
+	// Only the winning cutout writes the tag. A waving plant owns both components of plantStep, even at extreme motion.
+	float sceneAlpha = swayA > 0.0 ? 2.0 + swayA : alpha;
+	if (SO_PLANT_STEP && swayA <= 0.0) {
+		if (plantSway) sceneAlpha = soPlantAlpha(in.plantStep);
+		else if (in.plantStep.x > 0.5h) sceneAlpha = 1.4375;
+	}
 #ifdef MCOPT_GI
-	ShadeOwnOut out = soColor(float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha));
+	ShadeOwnOut out = soColor(float4(rgb, sceneAlpha));
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float3 transmission = airTransmission * shadeFogTransmission(fogValue * sf.fogColor.a, sf);
@@ -1797,6 +1874,6 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 	return out;
 #else
-	return float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha);
+	return float4(rgb, sceneAlpha);
 #endif
 }

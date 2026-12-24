@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import mcopt.metal.MetalShaderRegistry;
+import mcopt.metal.shade.dh.ShadeDh;
 import mcopt.metal.shade.water.ShadeWater;
 import mcopt.metal.shade.weather.ShadeWeather;
 
@@ -157,6 +158,13 @@ public final class ShadeMsl {
 	public static final int AO = 1 << 10;
 	/** Opaque raster only. SSGI shares the AO projection and can run with or without AO. */
 	public static final int SSGI = 1 << 11;
+	/** Both terrain stages. The grid size stays live in ShadeFrame. */
+	public static final int SHADOW_PIXEL = 1 << 12;
+	/**
+	 * Own translucent stage only: the stars' share in the water's mirror (mcopt.shade.water.starRefl below 100), only while
+	 * there are stars (ShadeWater.starsNow). Skipped by a uniform, that code still cost 1.6 ms over a sea by day (docs/dev/WATER.md).
+	 */
+	public static final int WATER_STARS = 1 << 13;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -192,8 +200,10 @@ public final class ShadeMsl {
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
+			+ ((leanBits & SHADOW_PIXEL) != 0 ? "#define SHADE_SHADOW_PIXEL\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
+			+ (translucent && (leanBits & WATER_STARS) != 0 ? "#define SHADE_WATER_STARS 1\n" : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
@@ -236,7 +246,8 @@ public final class ShadeMsl {
 		// before the water module (whose surface uses its ripples)
 		String weather = source.contains("fragment main0_out main0(") ? ShadeWeather.prelude(source.startsWith(TRANSLUCENT_DEFINE)) : "";
 		String lean = source.contains("fragment main0_out main0(") ? LEAN_TEST : "";
-		if (water && source.startsWith(TRANSLUCENT_DEFINE) && source.contains("fragment main0_out main0(")) return lean + prelude() + weather + ShadeWater.prelude() + source;
+		if (water && source.startsWith(TRANSLUCENT_DEFINE) && source.contains("fragment main0_out main0(")) return lean + prelude() + weather
+			+ (ShadeWater.starReflCode() != 0 ? "#define SHADE_WATER_STARS 1\n" : "") + ShadeWater.prelude() + source;
 		return lean + prelude() + weather + source;
 	}
 
@@ -394,9 +405,47 @@ public final class ShadeMsl {
 		return colorFormats.length == 1 && colorFormats[0] == ShadeEntity.HAND_FORMAT;
 	}
 
-	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
+	/** The particle mask follows the scene and any GI guides. Keep their indices unchanged. */
+	static int[] withParticleMask(int[] formats) {
+		int[] masked = java.util.Arrays.copyOf(formats, formats.length + 1);
+		masked[formats.length] = ShadeRender.R8;
+		return masked;
+	}
+
+	public static boolean particleFormats(int[] formats) {
+		return (formats.length == 2 || formats.length == 5 && ShadeExperimental.PTGI && ShadePixelGi.captureFormats(formats))
+			&& formats[formats.length - 1] == ShadeRender.R8 && (formats[0] & ~LEAN_MASK) == ShadeConfig.HDR_FORMAT;
+	}
+
+	private static final String PARTICLE_OUTPUT = "// mcopt: particle coverage\n";
+
+	/** Only enable writes on a successfully patched stage, including when entity lighting is off. */
+	public static boolean writesParticleMask(String source) {
+		return source.startsWith(PARTICLE_OUTPUT);
+	}
+
+	public static boolean particlePipeline(String name) {
+		return ShadeEntity.PIPELINES.getOrDefault(name, -1) == 2;
+	}
+
+	// Patch the final HDR stage so both the lit and vanilla paths keep their own cutout and alpha.
+	// The render target takes the maximum across overlapping particles, independently of the scene blend.
+	static String particleFragment(String name, String msl, int slot) {
+		if (!particlePipeline(name)) return msl;
+		int out = msl.indexOf("struct main0_out");
+		int end = out < 0 ? -1 : msl.indexOf("};", out);
+		int entry = msl.indexOf(FRAGMENT_ENTRY);
+		if (end < 0 || entry < end || msl.indexOf("return out;", entry) < 0) return msl;
+		Matcher color = COLOR0.matcher(msl).region(out, end);
+		if (!color.find() || msl.substring(out, end).contains("[[color(" + slot + ")]]")) return msl;
+		String coverage = name.equals("minecraft:pipeline/opaque_particle") ? "1.0h" : "half(out." + color.group(1) + ".a)";
+		return PARTICLE_OUTPUT + msl.substring(0, end) + "    half mcoptParticle [[color(" + slot + ")]];\n"
+			+ msl.substring(end, entry) + msl.substring(entry).replace("return out;", "{ out.mcoptParticle = " + coverage + "; return out; }");
+	}
+
+	/** Whether colorFormats are an HDR world target's (scene, optional guides and particle mask). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
+		if (colorFormats.length != 1 && !particleFormats(colorFormats) && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
 		int f = colorFormats[0] & ~LEAN_MASK;
 		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
 	}
@@ -424,6 +473,9 @@ public final class ShadeMsl {
 
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
+			if (ShadeDh.WATER.equals(pipelineName) && (colorFormats[0] & ShadeDh.STARS) != 0) return "#define SHADE_WATER_STARS 1\n" + msl;
+			if (colorFormats.length == 2 && ShadeDh.writesAo(pipelineName, registry, colorFormats))
+				return "#define SHADE_AO\n" + (colorFormats[1] == ShadeDh.SSGI_DEPTH ? "#define SHADE_SSGI\n" : "") + msl;
 			if (handTarget(colorFormats)) {
 				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
@@ -431,7 +483,8 @@ public final class ShadeMsl {
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
 			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
-			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
+			String hdr = lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
+			return particleFormats(colorFormats) ? particleFragment(pipelineName, hdr, colorFormats.length - 1) : hdr;
 		}
 
 		@Override
@@ -455,15 +508,25 @@ public final class ShadeMsl {
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
 		int[][] sets = prewarmWorld(name);
-		if (sets == null || !ShadeExperimental.PTGI || !(ShadePathGi.running() || GiWarmUp.prewarmCapture())) return sets;
+		if (sets == null) return null;
+		boolean capture = ShadeExperimental.PTGI && (ShadePathGi.running() || GiWarmUp.prewarmCapture());
+		boolean mask = mcopt.metal.shade.taa.TaaConfig.ENABLED && mcopt.metal.shade.taa.TaaConfig.particleMask();
+		if (!capture && !mask) return sets;
 		// The same pipeline may draw before the scene is ready, during capture, and after a live
 		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
 		// (GiWarmUp.prewarmCapture: also at the start-up reload when path tracing is switched on, so that the first traced
 		// frames do not build these on the render thread: with Metal's cache cold 0.2 to 0.8 s each, 6 to 19 of them.)
 		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
 		for (int[] formats : sets) {
+			boolean hdr = hdrTarget(formats);
+			// both layouts: only some HDR passes (sky, main, solid, the merged DH composite) carry the particle mask
 			expanded.add(formats);
-			if (hdrTarget(formats)) expanded.add(ShadePixelGi.formats(formats[0]));
+			if (mask && hdr) expanded.add(withParticleMask(formats));
+			if (hdr && capture) {
+				int[] guides = ShadePixelGi.formats(formats[0]);
+				expanded.add(guides);
+				if (mask) expanded.add(withParticleMask(guides));
+			}
 		}
 		return expanded.toArray(int[][]::new);
 	}
@@ -535,7 +598,7 @@ public final class ShadeMsl {
 				List.of("DynamicTransforms", "Projection", "Sampler0")));
 		}
 		if (ShadeConfig.HDR) {
-			mcopt.metal.shade.dh.ShadeDh.register(); // FT1: Distant Horizons' LOD terrain lit by the shade model
+			ShadeDh.register(); // FT1: Distant Horizons' LOD terrain lit by the shade model
 			MetalShaderRegistry.setFormatAdapter(FORMAT_ADAPTER);
 			MetalShaderRegistry.setPrewarm(ShadeMsl::prewarm);
 		}

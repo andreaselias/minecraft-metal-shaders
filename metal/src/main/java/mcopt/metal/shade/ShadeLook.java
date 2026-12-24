@@ -35,7 +35,7 @@ import org.joml.Matrix4f;
  */
 public final class ShadeLook {
 	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
-	public static final int SIZE = ShadePbr.SSR ? 1328 : ShadeExperimental.PTGI ? 1312 : 1280;
+	public static final int SIZE = ShadePbr.SSR ? 1360 : ShadeExperimental.PTGI ? 1344 : 1312;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -65,16 +65,24 @@ public final class ShadeLook {
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
 		// (look pass) x the glowing blocks' look bits (emissiveLook), y grade.hueKeep; the sea lantern's atlas sprite (u0, v0, u1, v1)
 		LOOK_EM = 1248, SEA_LANTERN = 1264,
+		// (mcopt.shade.fireflies) the firefly bush's glowing sprite (u0, v0, u1, v1; 0 with the key off), then x the
+		// fireflies' colour, y their brightness and lit share, z their speed (ShadeFireflies)
+		FIREFLY_BUSH = 1280, FIREFLY_LOOK = 1296,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
-		GI_SCENE = 1280, GI_CONTROL = 1296,
+		GI_SCENE = 1312, GI_CONTROL = 1328,
 		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
-		PBR_SSR = 1312;
+		PBR_SSR = 1344;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
+	/** (night horizon) mcopt.shade.nightHorizon, live, off as released: a clear night's horizon (shade_look.metal SHADE_FEATURE_NIGHT_HORIZON). */
+	public static boolean nightHorizon() {
+		return Live.b("mcopt.shade.nightHorizon", false);
+	}
+
 	/** ShadeLook.tier.y bits (SHADE_FEATURE_* in shade_look.metal). */
 	public static final int FEATURE_HDR = 1, FEATURE_BLOOM = 2, FEATURE_AUTO_EXPOSURE = 4, FEATURE_PCSS = 8, FEATURE_STARS = 16, FEATURE_HAZE = 32,
-		FEATURE_LIGHT_V2 = 64;
+		FEATURE_LIGHT_V2 = 64, FEATURE_FOG_HORIZON_CLAMP = 2048;
 
 	// ---- keyframes (bible §3.2), by sun elevation in degrees --------------------------------------------------------------
 	// columns: elevation, chroma gamma, light multiplier, ambient tint r g b, saturation, contrast a, bloom mix, VL k, mist sigma
@@ -432,6 +440,8 @@ public final class ShadeLook {
 		if (Live.b("mcopt.shade.stars", ShadeConfig.STARS)) bits |= FEATURE_STARS;
 		if (Live.b("mcopt.shade.haze", ShadeConfig.HAZE)) bits |= FEATURE_HAZE;
 		if (Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) bits |= FEATURE_LIGHT_V2;
+		// (issue #184) the border fog into the sky as drawn below the horizon; true: the horizon row, as before (shade_m2.metal shadeFogAir2)
+		if (Live.b("mcopt.shade.fogHorizonClamp", false)) bits |= FEATURE_FOG_HORIZON_CLAMP;
 		this.features = bits;
 	}
 
@@ -449,6 +459,7 @@ public final class ShadeLook {
 	private float lavaStillU0, lavaStillV0, lavaStillU1, lavaStillV1;
 	private float lavaFlowU0, lavaFlowV0, lavaFlowU1, lavaFlowV1;
 	private float seaLanternU0, seaLanternV0, seaLanternU1, seaLanternV1;
+	private float fireflyBushU0, fireflyBushV0, fireflyBushU1, fireflyBushV1;
 
 	void lichenRect(float u0, float v0, float u1, float v1) {
 		this.lichenU0 = u0;
@@ -470,6 +481,14 @@ public final class ShadeLook {
 		this.seaLanternV0 = v0;
 		this.seaLanternU1 = u1;
 		this.seaLanternV1 = v1;
+	}
+
+	/** (mcopt.shade.fireflies) the atlas sprite of the firefly bush's glowing texels (block/firefly_bush_emissive). */
+	void fireflyBushRect(float u0, float v0, float u1, float v1) {
+		this.fireflyBushU0 = u0;
+		this.fireflyBushV0 = v0;
+		this.fireflyBushU1 = u1;
+		this.fireflyBushV1 = v1;
 	}
 
 	void lavaFlowRect(float u0, float v0, float u1, float v1) {
@@ -534,10 +553,10 @@ public final class ShadeLook {
 		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
 		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
 		boolean ownMoon = ownMoon();
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize * ShadeBloodMoon.size() : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
 		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
-		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
+		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f) * ShadeBloodMoon.glow());
 		// (rainbow) x how much of the bow shows this frame: the weather's (after rain, weather.Rainbow) times user.rainbow (live).
 		// yz the sun it stands opposite of, along the sun's path (x along the world's x, y up the path): the one it formed under,
 		// not this frame's (weather.Rainbow). w the eye's reach under the clouds: the shower's near edge is
@@ -669,7 +688,16 @@ public final class ShadeLook {
 		float airSky = caveAir ? smooth(2f / 15f, 10f / 15f, this.eyeSky) : 1f;
 		caveAirOff = caveSun && airSky <= 0f; // (1.2.7, audit P5: ShadeVl.pack)
 		put4(b, CLOCK2, f.skyTime, airSky, caveAir ? 1f : 0f, caveSun ? airSky : 1f);
-		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features).putInt(TIER + 8, ShadeSettings.look()).putInt(TIER + 12, f.debug);
+		// (star twinkle) bits 23-29 of the feature lane: user.starTwinkle in signed steps of 5 % around 100 % (0 = as released;
+		// shade_m2.metal shadeStarTwinkle). Bit 30: (night depth) mcopt.shade.nightDepth, off as released, 10 or 20 (per cent; bit 8
+		// with it for 20). The modules that add their bits afterwards read the lane back and keep these
+		int twinkle = Math.round(Live.f(U + "starTwinkle", 1f, 0f, 4f) * 20f) - 20;
+		String depth = Live.s("mcopt.shade.nightDepth", "off");
+		int night = "20".equals(depth) ? 1 << 30 | 256 : "10".equals(depth) || "true".equals(depth) ? 1 << 30 : 0;
+		// bit 9: (night horizon) mcopt.shade.nightHorizon, off as released (ShadeFrame packs its darkening of the far land)
+		if (nightHorizon()) night |= 512;
+		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features | (twinkle & 127) << 23 | night).putInt(TIER + 8, ShadeSettings.look())
+			.putInt(TIER + 12, f.debug);
 		putRows(b, GRADE_IN, this.gradeIn);
 		putRows(b, GRADE_OUT, this.gradeOut);
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
@@ -709,7 +737,7 @@ public final class ShadeLook {
 			Live.f(U + "leafLight", 1f, 0f, 3f), Live.f(U + "emissive", 1f, 0f, 3f));
 		// user1: x Distant Horizons' far water: its reflections' strength (= the near water's, user waterReflect), y its screen-space
 		// part (1 on, 0 = the player's "sky only"), z the near water's foam (user.foam), w its refraction (user.refraction)
-		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags(), // y: bit 0 the far water's screen-space part, bits 1-5 dhFlags
+		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags() + 256f * dhStarRefl() + 65536f * starFixed(), // y: bit 0 the far water's screen-space part, bits 1-5 dhFlags, 8-15 dhStarRefl
 			Live.f(U + "foam", 1f, 0f, 3f), Live.f(U + "refraction", 1f, 0f, 3f));
 		// user2: x the sun's glint on water (user.glint), y beacon radiance, z (candidate 6) Distant Horizons' sea: the swell's strength
 		// (ShadeWater.dhSwell, 0 = flat), w its share in the mirrored direction (= the near water's mcopt.shade.water.swellRefl)
@@ -755,7 +783,10 @@ public final class ShadeLook {
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
 		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		put4(b, FIREFLY_LOOK, ShadeFireflies.packedColour(), ShadeFireflies.packedLevel(), ShadeFireflies.speed(), 0f);
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
+		if (ShadeFireflies.on()) put4(b, FIREFLY_BUSH, this.fireflyBushU0, this.fireflyBushV0, this.fireflyBushU1, this.fireflyBushV1);
+		else put4(b, FIREFLY_BUSH, 0f, 0f, 0f, 0f);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
@@ -768,6 +799,16 @@ public final class ShadeLook {
 		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
 	}
 
+	/** user1.y bit 16 (mcopt.shade.water.starReflFixed, live, on; used below starRefl 100): the stars mirrored once, by the flat face. */
+	private static int starFixed() {
+		return Live.b("mcopt.shade.water.starReflFixed", true) ? 1 : 0;
+	}
+
+	/** user1.y bits 8-15: 0 = the far sea mirrors the stars as before, else ShadeWater.starReflCode (dh_terrain.fs.metal dhWaterReflection, dhWaterStar). */
+	private static int dhStarRefl() {
+		return mcopt.metal.shade.water.ShadeWater.starReflCode();
+	}
+
 	/** Live flags in user1.y above its bit 0 (an exact small float), shared by the two terrain libraries and DH's HDR copy (shade_look.metal). */
 	private static int dhFlags() {
 		if (!mcopt.metal.shade.dh.ShadeDh.LIGHT) return 0;
@@ -775,7 +816,8 @@ public final class ShadeLook {
 		return (Live.b("mcopt.shade.dh.grass", true) ? 1 : 0)
 			| (water && Live.b("mcopt.shade.dh.absorption", true) ? 2 : 0)
 			| (water && Live.b("mcopt.shade.dh.shore", true) ? 4 : 0)
-			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 2) << 3);
+			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 3) << 3)
+			| (Live.b("mcopt.shade.dh.glow", true) ? 32 : 0);
 	}
 
 	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
