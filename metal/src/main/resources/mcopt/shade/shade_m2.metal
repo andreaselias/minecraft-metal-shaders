@@ -950,6 +950,16 @@ static inline float3 shadeHazeTransmittance(float3 p, constant ShadeFrame &f, co
 static inline float shadeNightLand(constant ShadeFrame &f) {
 	return 1.0 - f.horizon[1].w; // (ShadeFrame.java: the darkening, worked out once a frame)
 }
+
+// (night depth) mcopt.shade.nightDepth: the night sky's picture a tenth darker toward the zenith (a fifth with
+// mcopt.shade.nightDepth=20), the horizon as it was; 1 with the key off. shadeSkyRadiance2 draws it, and the water's own
+// looks at the plain sky take it too (water.metal shadeWaterSkySeen, shadeWaterSkyRefl), so that the mirror matches the
+// sky. The light on the land comes from the sky's table, which is left alone (the terrain's level did not move by 0.02 of
+// a display level in the lab, with a full moon and with none).
+static inline float shadeNightDepth(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
+	if ((L.tier.y & SHADE_FEATURE_NIGHT_DEPTH) == 0) return 1.0;
+	return 1.0 - ((L.tier.y & SHADE_FEATURE_NIGHT_DEPTH_2) != 0 ? 0.2 : 0.1) * smoothstep(0.05, 0.80, dir.y) * smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+}
 static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T,
                                      thread float3 &Ssun) {
 	float t = length(p);
@@ -1166,11 +1176,15 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 #ifdef MCOPT_GI
 	if (air && edge > 0.002) {
+		edgeBelow *= shadeNightDepth(float3(v.x, max(v.y, 0.0), v.z), f, L);
 		radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
 		if (hdrTransmission != nullptr) *hdrTransmission *= 1.0 - edge;
 	}
 #else
-	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
+	if (air && edge > 0.002) {
+		edgeBelow *= shadeNightDepth(float3(v.x, max(v.y, 0.0), v.z), f, L); // (night depth: into the sky as it is drawn behind)
+		radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
+	}
 #endif
 	return radiance;
 }
@@ -1417,16 +1431,6 @@ static float3 shadeMeteors(float3 dir, float pixelAngle, constant ShadeMeteorBuf
 	return sum * smoothstep(0.0, 0.16, dir.y);
 }
 
-// (night depth) mcopt.shade.nightDepth: the night sky's picture a tenth darker toward the zenith (a fifth with
-// mcopt.shade.nightDepth=20), the horizon as it was; 1 with the key off. shadeSkyRadiance2 draws it, and the water's own
-// looks at the plain sky take it too (water.metal shadeWaterSkySeen, shadeWaterSkyRefl), so that the mirror matches the
-// sky. The light on the land comes from the sky's table, which is left alone (the terrain's level did not move by 0.02 of
-// a display level in the lab, with a full moon and with none).
-static inline float shadeNightDepth(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
-	if ((L.tier.y & SHADE_FEATURE_NIGHT_DEPTH) == 0) return 1.0;
-	return 1.0 - ((L.tier.y & SHADE_FEATURE_NIGHT_DEPTH_2) != 0 ? 0.2 : 0.1) * smoothstep(0.05, 0.80, dir.y) * smoothstep(0.10, 0.22, -f.sunDirWorld.w);
-}
-
 // The Milky Way, baked into ShadeResources.milkyWay (equirectangular in galactic longitude/latitude; shade_post.metal's
 // bake): the band sits 62.9 degrees from the sun path, wheeling with the stars.
 static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
@@ -1539,6 +1543,24 @@ static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler
 	return sky;
 }
 
+// What the air leaves of a star's light toward dir (atmoA: the sky table's alpha there). The drawn sky and the water's copy of its
+// stars (shadeStarsSeen) both take it from here: a star the copy dims differently is not found in the mirrored image.
+static float shadeStarAir(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, float atmoA, float night) {
+	// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
+	float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, dot(dir, f.moonDirWorld.xyz));
+	float ext = atmoA * (1.0 - glare);
+	// (night horizon) the stars dim toward the horizon as through clear air, exp(-k airmass), instead of fading out with
+	// the sky table's transmittance (none left 8-10 degrees up)
+	if ((L.tier.y & SHADE_FEATURE_NIGHT_HORIZON) != 0) ext = max(ext, exp(-0.045 * min(1.0 / max(dir.y, 0.035), 28.0)) * (1.0 - glare));
+	return night < 1.0 ? mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night) : ext;
+}
+
+// The view's axis in the stars' frame: the big stars are drawn round on the screen.
+static float3 shadeStarsAhead(constant ShadeFrame &f, constant ShadeLook &L) {
+	float3 ahead = normalize(float3(f.viewProj[0][3], f.viewProj[1][3], f.viewProj[2][3]));
+	return float3(dot(L.celestial[0].xyz, ahead), dot(L.celestial[1].xyz, ahead), dot(L.celestial[2].xyz, ahead));
+}
+
 // The overworld sky's radiance toward unit dir (pre-exposure): the atmosphere (sky-view LUT), a procedural sun disc with
 // per-channel limb darkening and its Mie aureole, the moon, stars and the Milky Way at night. pixelAngle: radians per pixel.
 // M: the night's meteors in flight.
@@ -1606,24 +1628,12 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 			if (L.night.x > 0.0) {
 				float twinkle = shadeStarTwinkle(L);
 				behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night, twinkle);
-				if (twinkle > 1.0) {
-					// the view's axis in the stars' frame: the big stars are drawn round on the screen
-					float3 ahead = normalize(float3(f.viewProj[0][3], f.viewProj[1][3], f.viewProj[2][3]));
-					ahead = float3(dot(L.celestial[0].xyz, ahead), dot(L.celestial[1].xyz, ahead), dot(L.celestial[2].xyz, ahead));
-					behind += shadeBigStars(st, ahead, f, pixelAngle, night, min(twinkle - 1.0, 1.0));
-				}
+				if (twinkle > 1.0) behind += shadeBigStars(st, shadeStarsAhead(f, L), f, pixelAngle, night, min(twinkle - 1.0, 1.0));
 				if (M.count.x > 0) behind += shadeMeteors(dir, pixelAngle, M);
 				behind *= 0.9 * L.night.x;
 			}
 			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
-			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
-			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
-			float ext = atmosphere.a * (1.0 - glare);
-			// (night horizon) the stars dim toward the horizon as through clear air, exp(-k airmass), instead of fading out with
-			// the sky table's transmittance (none left 8-10 degrees up)
-			if ((L.tier.y & SHADE_FEATURE_NIGHT_HORIZON) != 0) ext = max(ext, exp(-0.045 * min(1.0 / max(dir.y, 0.035), 28.0)) * (1.0 - glare));
-			if (night < 1.0) ext = mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night);
-			behind *= brightness * ((1.0 - rain) * above) * ext;
+			behind *= brightness * ((1.0 - rain) * above) * shadeStarAir(dir, f, L, atmosphere.a, night);
 		}
 		float cover = 0.0;
 		float3 moonLight = float3(0.0);
@@ -1671,11 +1681,10 @@ static float3 shadeStarsSeen(float3 dir, constant ShadeFrame &f, constant ShadeL
 	float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
 	float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
 	// (star twinkle: the stars as the sky draws them now, shadeStarTwinkle)
-	float3 stars = shadeStars(st, dir, f, L.renderScale.x * widen, pixelAngle, night, shadeStarTwinkle(L)) * (0.9 * L.night.x);
-	float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, dot(dir, f.moonDirWorld.xyz));
-	float ext = atmoA * (1.0 - glare);
-	if (night < 1.0) ext = mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night);
-	return stars * (brightness * (1.0 - rain) * smoothstep(-0.03, 0.01, dir.y) * ext);
+	float twinkle = shadeStarTwinkle(L);
+	float3 stars = shadeStars(st, dir, f, L.renderScale.x * widen, pixelAngle, night, twinkle);
+	if (twinkle > 1.0) stars += shadeBigStars(st, shadeStarsAhead(f, L), f, pixelAngle * widen, night, min(twinkle - 1.0, 1.0));
+	return stars * (0.9 * L.night.x * brightness * (1.0 - rain) * smoothstep(-0.03, 0.01, dir.y) * shadeStarAir(dir, f, L, atmoA, night));
 }
 
 // (rainbow) The rainbow after rain (ShadeLook.user6.x: how much shows, weather.Rainbow): rgb the light the shower's drops send
