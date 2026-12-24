@@ -224,7 +224,7 @@ measured brightness already sees every cloud as drawn (the storm deck, cirrus an
 cloud shadows): it dims the star by itself (-13 % there). No transmittance factor is applied.
 
 The effects are drawn by their own pass (`shade_flare_pass`, RG11B10F at half the output's size per axis,
-`ShadeResources` 19) and the final pass adds it with one bilinear read, in linear HDR after the bloom and before the grade
+`ShadeResources` 20) and the final pass adds it with one bilinear read, in linear HDR after the bloom and before the grade
 and the tonemap. Evaluated in the final pass itself the ghosts cost 0.2-0.4 ms at 2940x1846 for about 0.03 ms of
 arithmetic: that pass keeps few threads in flight and hides little extra work. The two pipelines are built the first time
 an effect is switched on, not with the post chain: built at start, the frame cost +0.18 ms with every effect off (10

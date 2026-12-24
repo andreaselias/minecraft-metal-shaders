@@ -200,16 +200,17 @@ struct ShadeResources {
 	texture2d<half> aoPrev;      // 17 AO history, RG16F visibility and linear depth
 #ifdef SHADE_SSGI
 	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
+#else
+	texture2d<half> ssgiUnused;  // 18 the entries are read by their offset, so this one keeps its place
 #endif
-#endif
-	// entries are positional: a library built without AO / SSGI keeps their slots so the ones after them stay in place
-#ifndef SHADE_AO
+	texture2d<half> contactPrev; // 19 R8 contact shadow, 1 = lit (contact.metal)
+#else
+	// entries are positional: a library built without AO keeps its slots so the ones after them stay in place
 	texture2d<half> _slot17;
-#endif
-#if !defined(SHADE_AO) || !defined(SHADE_SSGI)
 	texture2d<half> _slot18;
+	texture2d<half> _slot19;
 #endif
-	texture2d<half> lensFlare;   // 19 (#170) RG11B10F the lens flare at half the output's size (shade_flare_pass), added by the final pass
+	texture2d<half> lensFlare;   // 20 (#170) RG11B10F the lens flare at half the output's size (shade_flare_pass), added by the final pass
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of

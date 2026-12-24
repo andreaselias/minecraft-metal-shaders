@@ -128,7 +128,7 @@ public final class ShadePost {
 	private static int milkyWayLookIndex = -1, milkyWayFailed;
 	private static long library, psoDown0, psoDown, psoUp, psoFinal, psoEncode, psoDecode, psoHistogram, psoExposure, milkyWay;
 	private static volatile long psoFlareVis; // (#170) the lens flare's lights, once a frame
-	/** (#170) the flare's own pass and its target (half the output's size per axis, ShadeResources 19). */
+	/** (#170) the flare's own pass and its target (half the output's size per axis, ShadeResources 20). */
 	private static volatile long psoFlareDraw; // (#170) built with psoFlareVis, off the render thread
 	private static long flareTex;
 	private static int flareW, flareH;
@@ -177,7 +177,7 @@ public final class ShadePost {
 	}
 	private static volatile boolean flareFailed;
 	private static final java.util.concurrent.atomic.AtomicBoolean flareBuilding = new java.util.concurrent.atomic.AtomicBoolean();
-	private static final int RES_LENS_FLARE = 19;
+	private static final int RES_LENS_FLARE = 20;
 	/** (#170) The sun's exposed luminance at its disc for whole reflections and a whole Diffraction glare (they fade in from half
 	 * of it; the moon's is a quarter). */
 	private static final float FLARE_THRESHOLD = 10f;
