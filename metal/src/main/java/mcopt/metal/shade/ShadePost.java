@@ -710,7 +710,9 @@ public final class ShadePost {
 			boolean direct = mcopt.metal.shade.dh.ShadeDh.directFrame();
 			if (!direct && ShadeConfig.DH_BRIDGE && !bridgeOpen && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
 			if (!intoMain) {
-				if (direct) applyPendingClear();
+				// 26.4's Main carries the frame's clear itself: an End sky drawn here would be wiped by it (a black sky with Distant
+				// Horizons on). It stays pending, and Main draws it in place of its clear; nothing reads the HDR target before.
+				if (direct && !endSkyPending) applyPendingClear();
 				// DH uses its own clip planes and later writes translucent depth. Capture linear opaque
 				// depth with the colour, preserving its D32 attachment and the RGBA8 bed codes in both modes.
 				if (ShadeAo.pending() && "distantHorizons:TerrainRenderer".equals(label) && ShadeDh.aoAvailable()
