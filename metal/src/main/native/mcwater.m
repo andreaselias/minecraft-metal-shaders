@@ -68,7 +68,7 @@ typedef struct {
 	int rhCur, rhCaptured;
 	int dev; // (1.2.9 pricing, ShadeWater.frame: state.x as Java sends it) bit 0: no depth pyramid (-Dmcopt.shade.water.devNoPyr)
 	// (2026-12-25, mcopt.shade.water.mirror) the mirrored scene's depth map for the surface seen from below (water.metal
-	// shade_water_mirror: its layout), made after each copy while the camera is under water; fragment buffer(20). mirrorWant: the
+	// shade_water_mirror: its layout), made after each copy while the camera is under water; fragment buffer(21). mirrorWant: the
 	// key as Java sent it this frame (far.z's 4096s, which only a capture that made the map puts back). dummyMirror: bound before.
 	id<MTLBuffer> mirror, dummyMirror;
 	id<MTLComputePipelineState> mirrorPso, mirrorClosePso;
@@ -249,7 +249,7 @@ void mc_water_bind(Enc *enc) {
 	if (s->pyrPso && s->hzPso) [r setFragmentTexture:valid && s->hz ? s->hz : s->dummyHz atIndex:31]; // (dev: both marches)
 	[r setFragmentBytes:&s->params length:sizeof(WaterParams) atIndex:23];
 	// (read only while far.z says this frame's was made)
-	[r setFragmentBuffer:s->mirror ? s->mirror : s->dummyMirror offset:0 atIndex:20];
+	[r setFragmentBuffer:s->mirror ? s->mirror : s->dummyMirror offset:0 atIndex:21];
 	if (s->params.rhist[3] > 0.0f) { // (2026-11-06) the reflection history's code is compiled in (SHADE_WATER_RHIST)
 		int have = s->rh[0] && s->rh[1];
 		[r setFragmentTexture:have ? s->rh[s->rhCur ^ 1] : s->dummyColor atIndex:29];

@@ -260,7 +260,7 @@ static half shadeWaterShadowFar(depth2d_array<float> map, sampler cmp, constant 
 #define SHADE_RH_PARAMS
 #define SHADE_RH_ARGS
 #endif
-// (2026-12-25) the mirrored scene's depth map for the surface seen from below (shadeWaterMirror; fragment buffer(20), mcwater.m)
+// (2026-12-25) the mirrored scene's depth map for the surface seen from below (shadeWaterMirror; fragment buffer(21), mcwater.m)
 #ifdef SHADE_SSR_HIER
 #define SHADE_MIRROR_PARAMS , const device uint *mirrorMap
 #define SHADE_MIRROR_ARGS , mirrorMap
@@ -3581,7 +3581,7 @@ static float4 shadeSsrBelow(float3 p0, float3 r, float2 pixel, float maxDist, fl
 // What the map cannot hold is what the picture does not show: a reflected ray that leaves the picture through a side or the top
 // (the top corners' rays) goes on against the edge's pixels, as the search does (shadeMirrorEdge).
 //
-// The map (fragment buffer(20)): width x height words of the depth copy's texture, row by row, then ((width + 7) / 8) x
+// The map (fragment buffer(21)): width x height words of the depth copy's texture, row by row, then ((width + 7) / 8) x
 // ((height + 7) / 8) words, the nearest image of each 8 x 8 pixels, then ((width + 127) / 128) x ((height + 127) / 128), the
 // nearest of each 128 x 128 (open water, which mirrors nothing, asks those and is done). A word: the image's view depth (clip w) as
 // float bits (positive floats order as their bits do), 0xffffffff none. Bit 0 set: filled in by shade_water_mirror_close.

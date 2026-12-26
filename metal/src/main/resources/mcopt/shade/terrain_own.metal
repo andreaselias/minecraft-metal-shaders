@@ -1109,7 +1109,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #ifdef SHADE_SSR_HIER
 	// (2026-12-25) the mirrored scene's depth map for the surface seen from below (water.metal SHADE_MIRROR_PARAMS; mcwater.m)
-	, const device uint *mirrorMap [[buffer(20)]]
+	, const device uint *mirrorMap [[buffer(21)]]
 #endif
 #endif
 #ifdef MCOPT_HDR
