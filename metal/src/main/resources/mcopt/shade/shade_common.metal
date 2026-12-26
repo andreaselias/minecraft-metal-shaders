@@ -17,7 +17,8 @@
 //                                            for the upper hemisphere, rendered once per frame (sky_lut.metal) before the sky
 //   sampler(13)  linear, clamp to edge       for the LUT
 // Slots 16-19 (buffers, textures) and samplers 12-15 are reserved for shade; so is the fragment stage's buffer(20), the
-// night's meteors (shade_m2.metal ShadeMeteorBuf: the sky's shader reads it).
+// night's meteors (shade_m2.metal ShadeMeteorBuf: the sky's shader reads it), and its buffer(21), the water's mirror map
+// (mcwater.m; terrain_own.metal reads it).
 //
 // SPACES. "World" below means camera-relative world space: world axes (+y up, the sun sets toward -x), origin at the
 // camera. Sodium terrain vertices, the sky and the shadow matrices all use it. Absolute = cameraBlock + cameraFract + P.
