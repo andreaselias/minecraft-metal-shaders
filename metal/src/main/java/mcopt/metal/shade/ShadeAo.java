@@ -190,6 +190,16 @@ final class ShadeAo {
 		return ssgi ? ShadeDh.SSGI_DEPTH : ShadeDh.AO_DEPTH;
 	}
 
+	/** The source of the visibility passes, or with bounce of the joint pass and its filter (ShadeCompile's warm-up builds them too). */
+	static String source(boolean dh, boolean bounce) {
+		return (dh ? "#define CORTAO_DH\n" : "") + ShadeMsl.resource("ao.metal") + (bounce ? "\n#define SSGI_PASS\n" : "") + ShadeMsl.resource("cortao.metal")
+			+ (bounce ? ShadeMsl.resource("ssgi.metal") : "");
+	}
+
+	static String contactSource() {
+		return ShadeMsl.resource("ao.metal") + ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("contact.metal");
+	}
+
 	// Only the prepass reads raw depth. The joint pass consumes its packed surface and the
 	// filter consumes the joint pass's linear depth. Keep all three on the same depth source.
 	private static final class Pipelines {
@@ -198,13 +208,7 @@ final class ShadeAo {
 		void prepare(boolean dh) {
 			boolean compile = (ssgi ? joint : cortao) == 0;
 			if (!compile && (!debug || debugPipeline != 0)) return;
-			String source = (dh ? "#define CORTAO_DH\n" : "") + ShadeMsl.resource("ao.metal");
-			if (compile) {
-				if (ssgi) source += "\n#define SSGI_PASS\n";
-				source += ShadeMsl.resource("cortao.metal");
-				if (ssgi) source += ShadeMsl.resource("ssgi.metal");
-			}
-			long lib = ShadeRender.library(source);
+			long lib = ShadeRender.library(compile ? source(dh, ssgi) : (dh ? "#define CORTAO_DH\n" : "") + ShadeMsl.resource("ao.metal"));
 			try {
 				if (prepass == 0) prepass = ShadeRender.computePipeline(lib, "cortao_pre");
 				if (table == 0) {
@@ -271,7 +275,7 @@ final class ShadeAo {
 		if (marched == 0) marched = ShadeNative.aoTexture(w, h, 2);
 		if (touch == 0) touch = ShadeNative.aoTexture(w, h, 2);
 		if (smooth == 0) {
-			long lib = ShadeRender.library(ShadeMsl.resource("ao.metal") + ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("contact.metal"));
+			long lib = ShadeRender.library(contactSource());
 			try {
 				march = ShadeRender.computePipeline(lib, "contact_march");
 				smooth = ShadeRender.computePipeline(lib, "contact_filter");
