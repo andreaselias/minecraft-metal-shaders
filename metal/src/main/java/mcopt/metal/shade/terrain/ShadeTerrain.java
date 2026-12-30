@@ -341,8 +341,13 @@ public final class ShadeTerrain {
 	 */
 	private static int readyOrFull(boolean translucent, int bits) {
 		int t = translucent ? TRANSLUCENT : 0, full = bits & ShadeMsl.SHADOW_PIXEL;
-		if (!warming || (bits & ~(255 | full)) != 0 || WARMED.contains(t | bits) || !WARMED.contains(t | full) || !LIBRARIES.containsKey(t | bits)) return bits;
-		return full;
+		if (!warming || (bits & ~(255 | full)) != 0 || WARMED.contains(t | bits) || !LIBRARIES.containsKey(t | bits)) return bits;
+		return WARMED.contains(t | full) || built(t | full) && !built(t | bits) ? full : bits; // (its library alone also saves building bits' here)
+	}
+
+	private static boolean built(int key) {
+		CompletableFuture<Long> f = LIBRARIES.get(key);
+		return f != null && f.getNow(0L) != 0;
 	}
 
 	/** Whether a frame may draw with the variant: asked for by one, it is built ahead of the start-up's queue if it isn't yet. */
