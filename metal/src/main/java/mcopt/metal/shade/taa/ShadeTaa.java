@@ -74,9 +74,16 @@ public final class ShadeTaa {
 	 * with DH needs its passes on the sub-rect too (FT2).
 	 */
 	private static final boolean FIXED_FOR_DH = mcopt.metal.DhCompat.loaded();
-	private static final DynamicResolution DRS = new DynamicResolution(TaaConfig.SCALE, TaaConfig.SCALE_MIN, TaaConfig.SCALE_MAX, TaaConfig.DRS_FPS);
+	private static volatile DynamicResolution DRS = new DynamicResolution(TaaConfig.SCALE, TaaConfig.SCALE_MIN, TaaConfig.SCALE_MAX, TaaConfig.DRS_FPS);
 	/** (1.1) Whether the last frame ran the dynamic resolution (mcopt.shade.drs is live: on again, the controller starts over). */
 	private static boolean drsLast = TaaConfig.DRS;
+
+	public static void reloadPreset() {
+		TaaConfig.reloadPreset();
+		DRS = new DynamicResolution(TaaConfig.SCALE, TaaConfig.SCALE_MIN, TaaConfig.SCALE_MAX, TaaConfig.DRS_FPS);
+		drsLast = TaaConfig.drs();
+		if (instance != null) instance.invalidateHistory();
+	}
 
 	private final Object encoder;
 	private final long ctx, enc, taa;
@@ -506,9 +513,8 @@ public final class ShadeTaa {
 			// (2: by day too, to time it over a scene that moves)
 			int ws = Math.clamp(Integer.getInteger("mcopt.shade.taa.waterStars", 1), 0, 2);
 			if (cut || this.position == null || mcopt.metal.shade.water.ShadeWater.starReflCode() == 0 || sf.dimension != mcopt.metal.shade.ShadeFrame.DIM_OVERWORLD || (ws < 2 && sf.sunDir.y > -0.10f)) ws = 0;
-			// (w = 1 + leafMinPx with the leaves, at most 5: taa.metal taaLeafW takes the stars' 16 off)
 			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf || ws != 0 ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f,
-				(leaf ? 1f + TaaConfig.leafMinPx() : 0f) + (ws != 0 ? 16f : 0f));
+				(leaf ? 1f + TaaConfig.leafMinPx() : 0f) + (ws != 0 ? 16f : 0f)); // (taa.metal taaLeafW strips the water flag before using leafMinPx)
 			float lodStability = FIXED_FOR_DH ? mcopt.metal.shade.Live.f("mcopt.shade.dh.taaStability", 1f, 0f, 1f) : 0f;
 			put4(p + 352, TaaConfig.stillSoft(this.calmFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.calmFrames, this.phases), lodStability);
 			put4(p + 384, this.calmFrames > 0 ? 1f : 0f, TaaConfig.calmFade(), TaaConfig.clipGamma(true) - TaaConfig.clipGamma(false), (float) ((TaaConfig.layerKeep() ? 1 : 0) | (TaaConfig.plantSway() ? 2 : 0) | (TaaConfig.plantMotion() ? 4 : 0)

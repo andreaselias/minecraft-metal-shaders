@@ -1631,6 +1631,9 @@ constant bool F_SWAY = is_function_constant_defined(F_SWAY_SET) && F_SWAY_SET;
 // Only the shaded translucent variant with moving water needs the other corners.
 constant bool F_FLOW_SET [[function_constant(27)]];
 constant bool F_FLOW = is_function_constant_defined(F_FLOW_SET) && F_FLOW_SET;
+// Match the fragment library's SHADE_POM. Leave the quad fetch and varying out of every other layout.
+constant bool F_POM_SET [[function_constant(29)]];
+constant bool F_POM = is_function_constant_defined(F_POM_SET) && F_POM_SET && F_VARY;
 #endif
 
 // vanilla's linear_fog_value (the same as the fragment stage's below), for F_FV's per-vertex fog
@@ -1670,6 +1673,9 @@ struct VOut {
 	// shade_own_fs hands it to the TAA in the scene's alpha
 	half2 plantStep [[function_constant(F_VARY)]];
 	half3 flowNormal [[flat]] [[function_constant(F_FLOW)]];
+	// (realistic, parallax occlusion mapping) the quad's atlas rectangle (its corners' uv: min xy, max zw; 0 = unknown), so the
+	// march can wrap inside the sprite (ownQuadRect)
+	float4 shadeRect [[flat]] [[function_constant(F_POM)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half4 shadeColor [[function_constant(F_VARY)]];
@@ -1779,6 +1785,31 @@ static float3 ownQrecPos(device const void *arenaRaw, uint r, uint c) {
 	uint x = (w01.y >> ((ps & 1) * 16)) & 0xffff, y = (w23.x >> (((ps >> 1) & 1) * 16)) & 0xffff, z = (w23.y >> (((ps >> 2) & 1) * 16)) & 0xffff;
 	return OWN_POS3(arenaRaw, x, y, z);
 }
+
+#ifdef MCOPT_SHADE
+// (realistic, parallax occlusion mapping) the atlas rectangle of the solid quad whose corner vi is: min / max of its
+// 4 corners' uv (a record's two u and two v codes; a stub's or a compact quad's 4 vertices), for shade_own_fs' soPom
+static float4 ownQuadRect(device const void *arenaRaw, uint vi, bool rec) {
+	device const CVtx *k;
+	if (rec) {
+		device const uint *w = ((device const uint *) arenaRaw) + (vi >> 2) * 10;
+		if ((w[0] & 0x80000000u) == 0) {
+			float2 a = float2(float(w[4] & 0xffffu), float(w[5] & 0xffffu)), b = float2(float(w[4] >> 16), float(w[5] >> 16));
+			return float4(min(a, b), max(a, b)) / 65536.0;
+		}
+		k = ((device const CVtx *) arenaRaw) + w[1] * 4;
+	} else {
+		k = ((device const CVtx *) arenaRaw) + (vi & ~3u);
+	}
+	float2 lo = float2(float(k[0].u), float(k[0].v)), hi = lo;
+	for (uint c = 1; c < 4; c++) {
+		float2 t = float2(float(k[c].u), float(k[c].v));
+		lo = min(lo, t);
+		hi = max(hi, t);
+	}
+	return float4(lo, hi) / 65536.0;
+}
+#endif
 
 #ifdef OWN_QREC
 constant bool OWN_REC = true;
@@ -1915,7 +1946,7 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	if (k == 2 && abs(base - 0.25) < 0.04 && abs(abs(dy) - 0.75) < 0.04) return float3(0);
 	// (TAA, mcopt.shade.taa.plantSway) every vertex of a waving plant, its feet too: the resolve can't follow this sway (it has no
 	// motion vectors) and must not hold such a pixel's history as if it stood still
-	swA = -1.0;
+	if (trackStep) swA = -1.0;
 	float blockFloor = yq - base;
 	float floorY = blockFloor + (base >= 0.78 && yhi > blockFloor + 1.001 ? 1.0 : 0.0);
 	float h = abs(dy) >= 0.95 ? (dy > 0.0 ? 1.0 : 0.0) : saturate(p.y - floorY);
@@ -2234,6 +2265,8 @@ static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFr
 			float3(ownFetch(q + 2, arenaRaw, true).pos), float3(ownFetch(q + 3, arenaRaw, true).pos),
 			float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset));
 	}
+	// (realistic, parallax occlusion mapping) the solid quad's atlas rectangle, for shade_own_fs' soPom
+	if (F_POM && COMPACT && !TRANSLUCENT) out.shadeRect = ownQuadRect(arenaRaw, vi, OWN_REC);
 #endif
 	return out;
 }
@@ -2248,6 +2281,7 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
 #ifdef MCOPT_SHADE
+	if (F_POM) o.shadeRect = float4(0.0);
 	if (F_VARY) o.plantStep = half2(0.0h);
 #endif
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
@@ -2690,7 +2724,9 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(OWN_FS
 #endif
 	float2 pixelSize = 1.0f / float2(t.TextureSize);
 	float4 vc = getColor(in);
+#ifdef MCOPT_SHADE
 	vc.a = min(vc.a, 1.0f); // (above 1: a sway marker, own_vs F_SWAY)
+#endif
 	float4 color = (g.UseRgss == 1 ? sampleRGSS(atlas, atlasSampler, in.texCoord0, pixelSize) : sampleNearest(atlas, atlasSampler, in.texCoord0, pixelSize))
 		* vc;
 #ifdef MCOPT_SHADE
@@ -2802,9 +2838,12 @@ fragment float4 own_fs_flat(VOut in [[stage_in]]) {
 fragment void own_fs_alpha(VOut in [[stage_in]], constant Globals &g [[buffer(OWN_FS_GLOBALS)]], constant Terrain &t [[buffer(OWN_FS_TERRAIN)]], constant Fog &fog [[buffer(OWN_FS_FOG)]],
 	texture2d<float> atlas [[texture(OWN_FS_ATLAS)]], sampler atlasSampler [[sampler(14)]]) {
 	float2 pixelSize = 1.0f / float2(t.TextureSize);
-	// (the vertex alpha above 1 is a sway marker, own_vs F_SWAY: the vertex colour's own alpha is 1 there)
+	float vertexAlpha = getColor(in).a;
+#ifdef MCOPT_SHADE
+	vertexAlpha = min(vertexAlpha, 1.0f); // above 1 is a sway marker, own_vs F_SWAY
+#endif
 	float a = (g.UseRgss == 1 ? sampleRGSS(atlas, atlasSampler, in.texCoord0, pixelSize) : sampleNearest(atlas, atlasSampler, in.texCoord0, pixelSize)).a
-		* min(getColor(in).a, 1.0f);
+		* vertexAlpha;
 	if (F_RICH) a = mix(fog.FogColor.a * a, a, in.chunkVisibility);
 	if (a < CUTOUT_LIMIT) discard_fragment();
 }

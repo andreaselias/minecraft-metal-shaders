@@ -110,8 +110,9 @@ public class ShadeMslDump {
 		Files.writeString(out.resolve("post.metal"), ShadeMsl.post());
 		Files.writeString(out.resolve("motion_blur.metal"), ShadeMsl.prelude() + ShadeMsl.resource("motion_blur.metal"));
 		Files.writeString(out.resolve("dof.metal"), ShadeMsl.prelude() + ShadeMsl.resource("dof.metal"));
+		Files.writeString(out.resolve("fx.metal"), ShadeMsl.resource("fx.metal"));
 		// the water module's own passes (wave bake, SSR coarse depth): ShadeWater.library
-		Files.writeString(out.resolve("water_passes.metal"), ShadeMsl.post() + mcopt.metal.shade.water.ShadeWater.prelude());
+		Files.writeString(out.resolve("water_passes.metal"), mcopt.metal.shade.water.ShadeWater.librarySource());
 		// M3 weather: the puddle/snow noise bake (ShadeWeather.bakeNoise)
 		Files.writeString(out.resolve("weather_noise.metal"), ShadeMsl.post() + "#define SHADE_WX_NOISE_BAKE\n" + mcopt.metal.shade.weather.ShadeWeather.prelude());
 		Files.writeString(out.resolve("vl.metal"), mcopt.metal.shade.vl.VlConfig.source()); // volumetric light (mcvl.m)

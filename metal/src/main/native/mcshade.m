@@ -53,6 +53,8 @@ static id<MTLBuffer> gpuBuffer;
 // (shooting stars, meteor showers: mc_shade_set_meteors) ShadeMeteorBuf, in the frame's ring slot. Not retained either.
 static id<MTLBuffer> meteorBuffer;
 static uint64_t meteorOffset;
+// (real moon map) albedo and normal atlases, retained here; fragment textures 40 and 41 (sky.fs.metal), the dummy while nil.
+static id<MTLTexture> moonMaps[2];
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
@@ -67,7 +69,11 @@ static id<MTLTexture> resourceSlots[SHADE_RES_RING_MAX][SHADE_RESOURCES];  // re
 static int resourceSlot;
 #define resourceBuffer resourceBuffers[resourceSlot]
 #define resourceTextures resourceSlots[resourceSlot]
-static id<MTLTexture> dummyTexture;
+#define SHADE_FROXEL_SLOT 21
+static id<MTLTexture> dummyTexture, dummyVolume;
+static id<MTLTexture> shadeFallback(int index) {
+	return index == SHADE_FROXEL_SLOT ? dummyVolume : dummyTexture;
+}
 // Borrowed render-thread resources. Metal retains each texture when it is encoded.
 id<MTLTexture> mc_gi_atmosphere(void) { return state && state->lutPipeline ? state->lut : nil; }
 id<MTLTexture> mc_gi_cloud_dome(void) { return resourceTextures[13]; }
@@ -197,8 +203,10 @@ void mc_shade_set(id<MTLBuffer> frame, uint64_t offset, id<MTLTexture> shadow, i
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r);
 
 // Binds the globals into enc's open render encoder (nothing when none is open or nothing is set yet).
+static bool bindGiVolume;
+void mc_water_bind_volume(id<MTLRenderCommandEncoder> r, id<MTLTexture> fallback);
 void mc_shade_bind(Enc *enc) {
-	mc_shade_bind_render(enc->render);
+	if (mc_shade_bind_render(enc->render) && bindGiVolume) mc_water_bind_volume(enc->render, dummyVolume);
 }
 
 void mc_water_bind(Enc *enc);  // mcwater.m
@@ -213,7 +221,9 @@ static void reopenBind(Enc *enc) {
 
 // mcopt 0.3 port (ShadeBindings.init): from now on every pass the backend splits and reopens in the middle of its draws
 // (mcopt's own terrain: its occlusion test, mc_tl_restart) gets the globals back before the next draw (mcmetal.m mc_reopen_hook).
-void mc_shade_reopen_hook(int on) {
+void mc_shade_reopen_hook(int on, int giVariants) {
+	// Compile-time capability, independent of whether tracing is currently running.
+	bindGiVolume = on && giVariants;
 	mc_reopen_hook = on ? reopenBind : NULL;
 }
 
@@ -225,9 +235,9 @@ static void useResources(id<MTLRenderCommandEncoder> r, MTLRenderStages stages, 
 	for (int i = 0; i < SHADE_RESOURCES; i++) {
 		id<MTLTexture> t = resourceTextures[i];
 		if (!t) {
-			if (dummyAdded || !dummyTexture) continue;
-			t = dummyTexture;
-			dummyAdded = YES;
+			t = shadeFallback(i);
+			if (!t || (t == dummyTexture && dummyAdded)) continue;
+			if (t == dummyTexture) dummyAdded = YES;
 		}
 		if (t == skipTarget) continue;
 		list[n++] = t;
@@ -271,6 +281,7 @@ int mc_shade_bind_render(id<MTLRenderCommandEncoder> r) {
 		[r setVertexBuffer:resourceBuffer offset:0 atIndex:19];
 		[r setFragmentBuffer:resourceBuffer offset:0 atIndex:19];
 		useResources(r, MTLRenderStageVertex | MTLRenderStageFragment, nil);
+		for (int i = 0; i < 2; i++) [r setFragmentTexture:(moonMaps[i] ?: dummyTexture) atIndex:40 + i];
 	}
 	if (meteorBuffer) [r setFragmentBuffer:meteorBuffer offset:meteorOffset atIndex:20];
 	return 1;
@@ -321,11 +332,16 @@ void mc_shade_set_m2(Ctx *ctx, id<MTLBuffer> look, uint64_t lookOff, id<MTLBuffe
 			td.usage = MTLTextureUsageShaderRead;
 			dummyTexture = [ctx->device newTextureWithDescriptor:td];
 			dummyTexture.label = @"mcopt shade: dummy";
+			// Slot 21 is texture3d even when the VL pass never runs. Match both its ID and its residency.
+			td.textureType = MTLTextureType3D;
+			td.depth = 1;
+			dummyVolume = [ctx->device newTextureWithDescriptor:td];
+			dummyVolume.label = @"mcopt shade: dummy volume";
 			for (int k = 0; k < SHADE_RES_RING_MAX; k++) {
 				resourceBuffers[k] = [ctx->device newBufferWithLength:SHADE_RESOURCES * 8 options:MTLResourceStorageModeShared];
 				resourceBuffers[k].label = @"mcopt shade: ShadeResources";
 				uint64_t *ids = resourceBuffers[k].contents;
-				for (int i = 0; i < SHADE_RESOURCES; i++) ids[i] = dummyTexture.gpuResourceID._impl;
+				for (int i = 0; i < SHADE_RESOURCES; i++) ids[i] = shadeFallback(i).gpuResourceID._impl;
 			}
 		}
 	}
@@ -345,7 +361,15 @@ void mc_shade_resource(int index, id<MTLTexture> texture) {
 	[texture retain];
 	[resourceTextures[index] release];
 	resourceTextures[index] = texture;
-	((uint64_t *)resourceBuffer.contents)[index] = (texture ? texture : dummyTexture).gpuResourceID._impl;
+	((uint64_t *)resourceBuffer.contents)[index] = (texture ? texture : shadeFallback(index)).gpuResourceID._impl;
+}
+
+// (real moon map) which: 0 albedo, 1 normal; nil unbinds. Encoders already made keep their own reference.
+void mc_shade_moon_map(int which, id<MTLTexture> texture) {
+	if (which < 0 || which > 1 || moonMaps[which] == texture) return;
+	[texture retain];
+	[moonMaps[which] release];
+	moonMaps[which] = texture;
 }
 
 // The next ShadeResources slot (ring of `ring` slots, 2..SHADE_RES_RING_MAX: more than the frames in flight), starting as a

@@ -141,7 +141,7 @@ struct VlParams {
 	float4 air9;      // 512 (2026-11 clouds) x the golden-hour sky mist's share over the volumetric clouds, by their transmittance
 	                  //     (1 = everywhere, round 1; 0 = clear sky only: the clouds keep their own sunset colours), y the air march's step
 	                  //     multiplier on silhouettes (> 1: on; mcopt.shade.vl.airEdgeSteps, vl_march), z what counts as one (the depth's
-	                  //     second difference over the largest depth around; mcopt.shade.vl.airEdgeTol), w bits: 1 march to the TAA history's depth, 2 unjittered ray (mcopt.shade.vl.stableDepth), 8 the froxels
+	                  //     second difference over the largest depth around; mcopt.shade.vl.airEdgeTol), w bits: 1 march to the TAA history's depth, 2 unjittered ray, 4 unjittered history (mcopt.shade.vl.stableDepth), 8 froxels
 #ifdef MCOPT_GI
 	float4 traced;    // 528 (path-traced lighting's light-shaft preview, its march only: mcvl.m sends 544 bytes then) x indoor
 	                  //     (mcopt.shade.ptgi.test.shafts.indoor), yzw the traced volume's corner (blocks, camera-relative)
@@ -484,7 +484,6 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	float2 fpos = float2(fpx) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
 	float d = depth.read(fpx);
-	float3 dir = vlDirection(ndc, f);
 	float dist = vlDistance(ndc, d, f);
 	// (issue #137, mcopt.shade.vl.stableDepth, live, bits) 1: march to the TAA history's two-layer depth instead of this frame's
 	// jittered one: on a leaf's rim the jitter moves this texel's depth sample between the leaf and what lies behind it every
@@ -498,15 +497,11 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	// final pass follow that unjittered ray too (vlTemporalRaw, ShadeFinalParams r.w bit 8): they still reprojected and read the
 	// jittered one, so a still camera's lookup moved by the jitter every frame.
 	const int stableMode = int(p.air9.w + 0.5);
-	// (bit 8, mcopt.shade.vl.froxel) the air's light is in the froxels (vl_froxel): every texel is taken as sky and only the
-	// streaks around the sun are left to this pass, for the sky's pixels
-	const bool skyLayer = VL_HDR && (stableMode & 8) != 0 && p.air.x > 0.5;
-	const bool realSky = d <= 0.0;
-	if (skyLayer) { d = 0.0; dist = 1e4; }
-	if (VL_HDR && (stableMode & 2) != 0) dir = vlDirection(ndc + f.jitter.xy, f);
+	// Select the ray before unprojection and normalization. Distance still uses the depth sample's raster position.
+	float3 dir = vlDirection(VL_HDR && (stableMode & 2) != 0 ? ndc + f.jitter.xy : ndc, f);
 	// (not on a frame whose VL history was dropped: a teleport or a dimension change; TAA may not have seen the cut yet and its
 	// history depth is then of the old place)
-	if (VL_HDR && !skyLayer && (stableMode & 1) != 0 && sl.ssr.y > 0.5 && p.temporal.y < 0.5) {
+	if (VL_HDR && (stableMode & 1) != 0 && sl.ssr.y > 0.5 && p.temporal.y < 0.5) {
 		// a surface's own point, so the camera's move since last frame (parallax) is in the lookup; the sky by its direction.
 		// Along this ray last frame's view depth is hD.w t + hO.w, so a depth z of that history lies at t = (z - hO.w) / hD.w.
 		bool surf = d > 0.0;
@@ -529,6 +524,11 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 			}
 		}
 	}
+	// (air9.w bit 8, mcopt.shade.vl.froxel) the air's light is in the froxels (vl_froxel): every texel is taken as sky and only the
+	// streaks around the sun are left to this pass, for the sky's pixels
+	const bool skyLayer = VL_HDR && (stableMode & 8) != 0 && p.air.x > 0.5;
+	const bool realSky = d <= 0.0;
+	if (skyLayer) { d = 0.0; dist = 1e4; }
 	// Step jitter: a per-frame offset (R1 sequence, integrated by the temporal pass) plus a quarter-step IGN spread across
 	// pixels. Neighbouring rays then sample nearly the same depths, so their shadow-map fetches stay in cache: full
 	// per-pixel jitter made the march 2-3x slower on a real (blocky, 16 MB) shadow map (tools/shade/vlbench.sh).
@@ -1020,7 +1020,7 @@ kernel void vl_froxel(uint2 tid [[thread_position_in_grid]], constant ShadeFrame
 	// what turns each layer's sums into light
 	float glow = 1.0 + sl.fogMisc.w;
 	float3 E = f.sunColor.rgb * (3.14159265 * shadeAirSun(sl));
-	float3 kR = E * sigR * (0.0596831 * (1.0 + mu * mu) * 2.0 * p.air2.z);
+	float3 kR = E * sigR * (0.0596831 * (1.0 + mu * mu) * 2.0 * p.air2.z * shadeNightLand(f));
 	float3 kM = E * ((0.8 * shadeHG(mu, SHADE_HAZE_MIE_G) + 0.2 * shadeHG(mu, -0.2)) * glow * alM / (1.0 - 0.5 * alM) * p.air2.z);
 	float phF = 0.0, octave = 1.0, aniso = 1.0;
 	if (p.air4.y > 0.0) phF = 1.875 * ((1.0 - p.air4.z) * vlHG(mu, p.air4.y) + p.air4.z * 0.0795775);
@@ -1035,7 +1035,7 @@ kernel void vl_froxel(uint2 tid [[thread_position_in_grid]], constant ShadeFrame
 	float3 apG = float3(0.0);
 	if (!shadeCloudDev(sl, SHADE_CLOUD_DEV_AP_SUN) && !shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_AP) && shadeFeature(sl, SHADE_FEATURE_HAZE) && dot(dir.xz, shadeSkyAxis(f)) > 0.0) {
 		float3 vs = float3(dir.x, max(dir.y, 0.0), dir.z);
-		apG = max(shadeSkyLookup(vs, skyLut, lutS, f) - shadeSkyLookup(vs, skyLut, lutS, f, 0.7071068), 0.0) * p.air2.z;
+		apG = max(shadeSkyLookup(vs, skyLut, lutS, f) - shadeSkyLookup(vs, skyLut, lutS, f, 0.7071068), 0.0) * (p.air2.z * shadeNightLand(f));
 	}
 	bool apOn = any(apG > 0.0);
 	// the sky behind this column (the last slice): the forest air, and the golden-hour mist (air8.y) by the clouds in front (air9.x)

@@ -64,6 +64,14 @@ public final class ShadeFrame {
 	public final Vector3f sunDir = new Vector3f(0, 1, 0), moonDir = new Vector3f(0, -1, 0);
 	private final Vector3f scratchSunView = new Vector3f();
 	public float moonPhase = 1f;
+	/** (lunar orbit) The share of the sun's light an eclipse leaves (1 = none covered), and of the moonlight the Earth's shadow leaves. */
+	public float sunVisible = 1f, moonLit = 1f;
+	/**
+	 * (red moon) What turns the moon red this frame: moonRed the lunar orbit's eclipse (the share of the disc in the Earth's umbra),
+	 * moonRedExt the blood moon (#174; ShadeBloodMoon.turned). ShadeBloodMoon makes one tint of the two for the moonlight, the sky and
+	 * the glow; the disc takes them apart (the eclipse's shadow is drawn on it per pixel, the blood moon is shadeBloodDisc).
+	 */
+	public float moonRed, moonRedExt;
 	public final ShadeSky.Result sky = new ShadeSky.Result();
 	public float sunIntensity, moonIntensity, mie = 1f;
 	public final float[] blockLight = {3.8f, 1.62f, 0.38f}; // torches: rich warm amber (~2200 K), hot core, steep falloff (shadeBlockCurve)
@@ -100,6 +108,8 @@ public final class ShadeFrame {
 	public float meteorShower;
 	/** (meteor showers) The night's number (a night belongs to the day it starts in): it varies a shower's pattern. Not packed. */
 	public long meteorNight;
+	/** Rain (not snow) is falling on the camera: its biome gets rain and nothing is overhead. */
+	public boolean rainOnCamera;
 	/**
 	 * (dark nights) The share of the direct light the clouds keep from the land, on average (ShadeClouds.groundShade: their
 	 * shadows' strength x the covered share of the sky; 0 without them). A raw input like rain, for ShadeLook's ground meter
@@ -173,8 +183,11 @@ public final class ShadeFrame {
 	public void updateAtmosphere(float dtSeconds, boolean snap) {
 		float skyRain = skyRain();
 		ShadeSky.sunsetAway = this.sunsetAway = Live.f(ShadeLook.U + "sunsetAway", 1f, 0f, 1f);
+		// (eclipse light) the menu's strengths (user.eclipseGlow, user.eclipseMetal): 1 = as designed, 0 = off
+		ShadeSky.eclipseGlowAmount = Live.f(ShadeLook.U + "eclipseGlow", 1f, 0f, 3f);
+		ShadeSky.eclipseMetalAmount = Live.f(ShadeLook.U + "eclipseMetal", 1f, 0f, 3f);
 		ShadeSky.Sky s = new ShadeSky.Sky(this.sunDir.x, this.sunDir.y, this.sunDir.z, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase,
-			skyRain, this.thunder);
+			skyRain, this.thunder, this.sunVisible, this.moonLit);
 		ShadeSky.compute(s, this.sky);
 		this.sunIntensity = s.sunIntensity();
 		this.moonIntensity = s.moonIntensity();
@@ -289,17 +302,25 @@ public final class ShadeFrame {
 		float skyRain = skyRain();
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
-		// The horizon palette uses RGB only. Its first w holds the shadow grid in texels per block.
-		int pixel = shadowPixel();
 		// horizon[7].w (mcopt.shade.water.starRefl): the luma a mirrored sky pixel must pass to be looked at for a star, 1.3 times
 		// the brightest of the nine colours packed here (shade_m2.metal shadeStarGate)
 		float brightest = luma(this.sky.zenith);
 		for (float[] h : this.sky.horizon) brightest = Math.max(brightest, luma(h));
-		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 0 ? pixel : i == 7 ? 1.3f * brightest + 1e-6f : 0f);
+		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 7 ? 1.3f * brightest + 1e-6f : 0f);
+		b.putFloat(HORIZON + 12, shadowPixel()); // horizon[0].w: shadow texels per block
 		// (night horizon) horizon[1].w: how much darker than the sky behind it the far land's air is tonight (shade_m2.metal
 		// shadeNightLand; 0 = as before), once a frame here: worked out per pixel in the fog it cost 0.36 ms over a lake
 		if (ShadeLook.nightHorizon() && this.dimension == DIM_OVERWORLD)
 			b.putFloat(HORIZON + 28, NIGHT_LAND * ShadeSky.smoothstep(0.10f, 0.22f, -this.sunDir.y) * (1f - skyRain));
+		// (lunar orbit) horizon[2..5].w, a solar eclipse's: the totality glow's and the metallic light's strength (shade_common.metal
+		// shadeEclipseSky), the corona's seed, and whether the soft shadows throw crescents this frame (shade_m2.metal shadeCrescent;
+		// only while the moon covers part of the sun, so that every other frame leaves it at the first test)
+		b.putFloat(HORIZON + 44, ShadeSky.eclipseGlowAmount).putFloat(HORIZON + 60, ShadeSky.eclipseMetalAmount);
+		if (LunarOrbit.active()) {
+			LunarOrbit.State lunar = LunarOrbit.current();
+			b.putFloat(HORIZON + 76, lunar.coronaSeed);
+			b.putFloat(HORIZON + 92, lunar.sunCover > 0 && Live.b(ShadeLook.U + "eclipseCrescents", true) ? 1f : 0f);
+		}
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);

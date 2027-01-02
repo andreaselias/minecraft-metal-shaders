@@ -62,12 +62,6 @@ public final class ShadeDh {
 	public static final int AO_DEPTH = ShadeRender.R32F | (1 << MetalHooks.TAG_SHIFT);
 	// Distinct PSO keys for the two readers. MetalHooks strips both tags before pipeline creation.
 	public static final int SSGI_DEPTH = ShadeRender.R32F | (2 << MetalHooks.TAG_SHIFT);
-	/**
-	 * On the far sea's first target: its variant with the stars' share (SHADE_WATER_STARS, mcopt.shade.water.starRefl below 100), drawn
-	 * only while there are stars (ShadeWater.starsNow). With that code in the one stage
-	 * the LODs' draws cost 6.71 ms over a sea by day against 5.61 (docs/dev/WATER.md).
-	 */
-	public static final int STARS = 4 << MetalHooks.TAG_SHIFT;
 	private static volatile boolean aoFailed;
 
 	public static boolean aoAvailable() {
@@ -80,6 +74,7 @@ public final class ShadeDh {
 	}
 
 	public static boolean aoTarget(int[] formats) {
+		// The tagged transparent PSO still carries the depth attachment, with its write mask off.
 		return formats.length == 2 && (formats[0] & ~STARS) == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
 	}
 
@@ -88,6 +83,12 @@ public final class ShadeDh {
 		return registry && OPAQUE.equals(name) && aoTarget(formats) && aoAvailable();
 	}
 
+	/**
+	 * Tag on the format of the far sea's target: its variant with the stars' share (SHADE_WATER_STARS, mcopt.shade.water.starRefl below
+	 * 100), drawn only while there are stars (ShadeWater.starsNow). With that code in the one stage
+	 * the LODs' draws cost 6.71 ms over a sea by day against 5.61 (docs/dev/WATER.md).
+	 */
+	public static final int STARS = 4 << MetalHooks.TAG_SHIFT;
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
 

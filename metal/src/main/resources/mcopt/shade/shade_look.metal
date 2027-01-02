@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1312 B + giScene/giControl with PTGI + pbrSsr with the PBR SSR = ShadeLook.SIZE)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1488 B = ShadeLook.SIZE in every variant)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -71,7 +71,7 @@ struct ShadeLook {
 	float4 dimTint;    // 752  dimension fog (Overworld xyz: SSGI gain, AO exponent and block light share)
 	float4 flash;      // 768  (M3 weather) xyz unit direction toward a lightning flash (camera-relative), w its light (radiance on a white surface, before exposure)
 	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z cave look strength at the eye, w +1 morning / -1 evening
-	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
+	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural, 3 fantasy, 4 realistic), w debug view
 	float4 gradeIn[3];    // 816  xyz rows of the scene grade + inset matrix, w glow lichen atlas u0, v0, u1
 	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, w lanes: 0 glow lichen atlas v1, 1 and 2 the glow squid's look, three bytes each
 	                      //      (1: body glow / 2, light points / 4, opacity; 0 = no squid look. 2: iridescence, pulse, wave; shade_selflit.metal)
@@ -118,7 +118,7 @@ struct ShadeLook {
 	float4 fantasyMagic;   // 1200
 	float4 lavaStill;      // 1216 block/lava_still atlas UV bounds (u0, v0, u1, v1)
 	float4 lavaFlow;       // 1232 block/lava_flow atlas UV bounds (u0, v0, u1, v1)
-	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep
+	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep, zw End black hole radius and disk brightness
 	float4 seaLantern;     // 1264 block/sea_lantern atlas sprite (u0, v0, u1, v1; 0 = not found)
 	float4 fireflyBush;    // 1280 block/firefly_bush_emissive atlas sprite (u0, v0, u1, v1; 0 = not found, or mcopt.shade.fireflies off)
 	float4 fireflyLook;    // 1296 x the fireflies' colour (sRGB, a byte each: r + 256 g + 65536 b), y a byte each: their brightness,
@@ -127,17 +127,40 @@ struct ShadeLook {
 #ifdef MCOPT_GI
 	float4 giScene;       // 1312 camera-relative scene origin, width in blocks (0 before publication)
 	float4 giControl;     // 1328 x = entity receivers, z = pixel capture active, w = replacing baked block light
+#else
+	float4 _giPad[2];
 #endif
 #ifdef SHADE_PBR_SSR
-#ifndef MCOPT_GI
-	float4 _ssrPad[2];    // 1312 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1344 either way
-#endif
 	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
 	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
 	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
-	float4 pbrSsr;        // 1344 (only in the SSR-compiled terrain variants; every other struct ends where it did)
+	float4 pbrSsr;        // 1344 (only in the SSR-compiled terrain variants)
+#else
+	float4 _ssrPad;       // 1344 where pbrSsr sits in the SSR-compiled variants: keeps the realistic fields at 1360 either way
 #endif
+	// (realistic) the rest of the labPBR material model (terrain_own.metal; ShadePbr.extra): x the hard-coded metals 230-237 as
+	// conductors (labPBR 1.3's n, k; 0 = every G >= 230 takes the albedo as F0), y the porosity's share of the wet darkening (B
+	// 0-64), z the subsurface scattering (B 65-255), w single tap for labPBR maps (ShadePbr.builtinOnly by default).
+	float4 pbr2;           // 1360
+	// (realistic) x lava noise strength, y the soft block edges' strength
+	// (shade_edges.metal; 0 = off), z their band width in blocks, w packed lava min/max/scale
+	float4 pbr3;           // 1376
+	// (realistic, soft edges) the dynamic lights' block occupancy window that buffer(22) holds: xyz its min block corner
+	// (absolute), w 1 = valid (the module on with its occlusion and the edges wanted), 0 = the edges are off
+	int4 occOrigin;        // 1392
+	// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom; ShadePbr.pom): x the height map's
+	// depth in blocks (0 = off), y the march's steps at a grazing view, z the distance it fades out by (blocks), w the height
+	// map's self-shadowing (0 = none)
+	float4 pom;            // 1408
+	// (issue #218) the sky seen through the water (water.metal): x how far Snell's window is opened (1 - mcopt.shade.water.snell;
+	// 0 = the real window); (issue #216) y 1 = another mod draws the sky (ForeignSky): the water shows the sky in the picture, not the
+	// shader's, z the air's fog colour for it off screen (three sRGB bytes, r + 256 g + 65536 b)
+	float4 waterSky;       // 1424
+	float4 handGlow;       // 1440 xy held lamps, right and left. x also carries the traced-light flags. zw unused.
+	float4 surfaceFx;      // 1456 x specular occlusion (ShadeAo.begin), y snow glow, z entity rim, w reserved
+	float4 endFx;          // 1472 x galaxies, y layered fog at island height, z volumetric void, w reserved
 };
+static_assert(sizeof(ShadeLook) == 1488, "Keep ShadeLook.SIZE and the probe buffers in sync");
 
 // ShadeLook.tier.y feature bits (bits 23-29 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.
@@ -199,20 +222,21 @@ struct ShadeResources {
 	texture2d<float> oreMask;   // 16 gem ore lookup and grain masks
 #ifdef SHADE_AO
 	texture2d<half> aoPrev;      // 17 AO history, RG16F visibility and linear depth
-#ifdef SHADE_SSGI
+#else
+	texture2d<half> _slot17;
+#endif
+#if defined(SHADE_AO) && defined(SHADE_SSGI)
 	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
 #else
-	texture2d<half> ssgiUnused;  // 18 the entries are read by their offset, so this one keeps its place
+	texture2d<half> _slot18;
 #endif
+#ifdef SHADE_AO
 	texture2d<half> contactPrev; // 19 R8 contact shadow, 1 = lit (contact.metal)
 #else
-	// entries are positional: a library built without AO keeps its slots so the ones after them stay in place
-	texture2d<half> _slot17;
-	texture2d<half> _slot18;
 	texture2d<half> _slot19;
 #endif
 	texture2d<half> lensFlare;   // 20 (#170) RG11B10F the lens flare at half the output's size (shade_flare_pass), added by the final pass
-	texture3d<half> vlFroxel;    // 21 RGBA16F the air's light (rgb) and transmittance (a) from the eye to each distance (vl.metal vl_froxel)
+	texture3d<half> vlFroxel;    // 21 RGBA16F integrated light and transmittance (vl.metal vl_froxel)
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of

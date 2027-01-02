@@ -2,7 +2,7 @@
 // (http://www.apache.org/licenses/LICENSE-2.0). Dev tool for mcopt native shading, not part of the mod.
 // pipecheck LAYOUT VS.metal FS.metal [VENTRY FENTRY]   |   pipecheck compile FILE.metal
 // Compiles both stages like mcopt (MSL 3.0, fast math) and builds a real MTLRenderPipelineState with mcopt's vertex
-// layout for LAYOUT (sodium | none | pos | postex | postexcolor | poscolor | dh33 | dh34 | lut | mrt), RGBA8Unorm color + Depth32Float (lut: RGBA16Float only; mrt: + RG11B10Float, no depth). Prints OK or the error.
+// layout for LAYOUT (sodium | none | pos | postex | postexcolor | poscolor | dh33 | dh34 | dh35 | dh35_blocks | lut | mrt), RGBA8Unorm color + Depth32Float (lut: RGBA16Float only; mrt: + RG11B10Float, no depth). Prints OK or the error.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 

@@ -119,7 +119,6 @@ static __attribute__((noinline)) float3 dhWaterStar(float3 scr, float2 uvp, floa
 		                 shadeLuma(float3(prev.sample(lin, saturate(uv - px), level(0.0)).rgb))) / prevExposure;
 		if (shadeLuma(c) <= side * 1.15) continue;
 		float4 atmo = shadeSkyLookupRGBA(d, lut, lutS, f);
-		atmo.rgb *= shadeNightDepth(d, f, L); // (night depth: the sky under the star as it is drawn)
 		float3 st = min(max(c - atmo.rgb, 0.0), shadeStarsSeen(d, f, L, atmo.a, pixelAngle, fl ? 1.6 : 2.0));
 		if (fl) {
 			// the sky was there (or a LOD, which the depth does not hold: darker than the sky at night, nothing above the LUT)
@@ -266,7 +265,9 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 #else
 		float4 cd = shadeCloudsDome(r, sl, sr.cloudDome);
 #endif
-		refl = mix(skyR * cd.a + cd.rgb, scr, wS);
+		skyR = skyR * cd.a + cd.rgb;
+		if (sl.waterSky.y > 0.5) skyR = shadeForeignSky(r, sf, sl, sg.exposure.x); // (issue #216) another mod's sky, as the near water
+		refl = mix(skyR, scr, wS);
 	}
 	refl *= open;
 	float3 glint = 0.0;

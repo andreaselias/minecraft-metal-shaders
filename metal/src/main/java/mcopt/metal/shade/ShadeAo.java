@@ -126,6 +126,7 @@ final class ShadeAo {
 		// ShadeDims.pack clears these two lanes in the Overworld. AO never runs in the Nether or End.
 		look.putFloat(ShadeLook.DIM_TINT + 4, EXPONENT * strength); // 100% = visibility squared
 		look.putFloat(ShadeLook.DIM_TINT + 8, blockLight + (touched ? 2 * Math.round(100f * contactStrength) : 0));
+		if (strength > 0f && Live.b("mcopt.shade.ao.specular", false)) look.putFloat(ShadeLook.SURFACE_FX, 1f);
 		ShadeRender.resource(17, HISTORY[read]);
 		bound = true;
 		if (touched) {
@@ -141,6 +142,12 @@ final class ShadeAo {
 
 	static boolean pending() {
 		return pending;
+	}
+
+	/** The source of the visibility passes, or with bounce of the joint pass and its filter (ShadeCompile's warm-up builds both too). */
+	static String source(boolean bounce, boolean dh) {
+		return (dh ? "#define CORTAO_DH\n" : "") + ShadeMsl.resource("ao.metal") + (bounce ? "\n#define SSGI_PASS\n" : "") + ShadeMsl.resource("cortao.metal")
+			+ (bounce ? ShadeMsl.resource("ssgi.metal") : "");
 	}
 
 	static boolean dhAttached() {
@@ -190,16 +197,6 @@ final class ShadeAo {
 		return ssgi ? ShadeDh.SSGI_DEPTH : ShadeDh.AO_DEPTH;
 	}
 
-	/** The source of the visibility passes, or with bounce of the joint pass and its filter (ShadeCompile's warm-up builds them too). */
-	static String source(boolean dh, boolean bounce) {
-		return (dh ? "#define CORTAO_DH\n" : "") + ShadeMsl.resource("ao.metal") + (bounce ? "\n#define SSGI_PASS\n" : "") + ShadeMsl.resource("cortao.metal")
-			+ (bounce ? ShadeMsl.resource("ssgi.metal") : "");
-	}
-
-	static String contactSource() {
-		return ShadeMsl.resource("ao.metal") + ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("contact.metal");
-	}
-
 	// Only the prepass reads raw depth. The joint pass consumes its packed surface and the
 	// filter consumes the joint pass's linear depth. Keep all three on the same depth source.
 	private static final class Pipelines {
@@ -208,7 +205,7 @@ final class ShadeAo {
 		void prepare(boolean dh) {
 			boolean compile = (ssgi ? joint : cortao) == 0;
 			if (!compile && (!debug || debugPipeline != 0)) return;
-			long lib = ShadeRender.library(compile ? source(dh, ssgi) : (dh ? "#define CORTAO_DH\n" : "") + ShadeMsl.resource("ao.metal"));
+			long lib = ShadeRender.library(compile ? source(ssgi, dh) : ShadeMsl.resource("ao.metal"));
 			try {
 				if (prepass == 0) prepass = ShadeRender.computePipeline(lib, "cortao_pre");
 				if (table == 0) {
@@ -275,7 +272,7 @@ final class ShadeAo {
 		if (marched == 0) marched = ShadeNative.aoTexture(w, h, 2);
 		if (touch == 0) touch = ShadeNative.aoTexture(w, h, 2);
 		if (smooth == 0) {
-			long lib = ShadeRender.library(contactSource());
+			long lib = ShadeRender.library(ShadeMsl.resource("ao.metal") + ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("contact.metal"));
 			try {
 				march = ShadeRender.computePipeline(lib, "contact_march");
 				smooth = ShadeRender.computePipeline(lib, "contact_filter");

@@ -167,13 +167,14 @@ public final class ShadeCompile {
 	/**
 	 * (issue #219) background(r) once the game's own shaders are in ({@link #loaded}): Metal runs only so many compiles at once, and
 	 * with its cache empty own terrain's stages in front of the game's took the resource load from 4 s to 27. first: what a world's
-	 * first frames draw with, on the pool as any; the rest a few at a time and at utility, below the game's workers: at the pool's
+	 * first frames draw with, ahead of other background work; the rest a few at a time and at utility, below the game's workers: at the pool's
 	 * QoS they took the cores from the opening world's data load (9 s instead of 0.6), and with every compile slot taken a pipeline
 	 * the render thread builds itself waited behind them (4 s). False: as background.
 	 */
 	public static synchronized boolean afterLoad(Runnable r, boolean first) {
 		if (pool == null) return false;
-		Runnable go = first ? () -> background(r) : () -> later(r);
+		// A stage requested by a frame can overtake speculative terrain work, still behind the game's reload.
+		Runnable go = first ? () -> execute(new Job(r, PRIORITY_WARM)) : () -> later(r);
 		if (held != null) held.add(go);
 		else go.run();
 		return true;
@@ -316,6 +317,7 @@ public final class ShadeCompile {
 			if (mcopt.metal.shade.water.ShadeWater.PANO && mcopt.metal.shade.taa.TaaConfig.ENABLED) water.add(Pso.fullScreen("shade_water_pano_fs", ShadeRender.RGBA16F));
 			if (mcopt.metal.shade.water.ShadeWater.BAKE) {
 				water.add(Pso.fullScreen("shade_water_bake_fs", ShadeRender.RGBA16F));
+				if (mcopt.metal.shade.water.WaterWake.setting() > 0f) water.add(Pso.fullScreen("shade_water_wake_fs", ShadeRender.RGBA16F));
 				if (mcopt.metal.shade.water.ShadeWater.DETAIL) water.add(Pso.fullScreen("shade_water_bake_detail_fs", ShadeRender.RGBA16F));
 				if (mcopt.metal.shade.water.ShadeWater.SWELL_CODE) water.add(Pso.fullScreen("shade_water_bake_swell_fs", ShadeRender.RGBA16F));
 			}
@@ -326,23 +328,28 @@ public final class ShadeCompile {
 			w.add(Map.entry("weather noise", () -> warm(ctx, mcopt.metal.shade.weather.ShadeWeather.noiseSource(), Pso.fullScreen("shade_wx_noise_fs", ShadeRender.RG16F))));
 		}
 		if (ShadeConfig.HDR && (Live.b("mcopt.shade.ao", false) || Live.b("mcopt.shade.ssgi", false))) {
-			// ShadeAo.Pipelines.prepare, over Distant Horizons' terrain too, and allocateContact
-			w.add(Map.entry("ambient occlusion", () -> {
-				boolean bounce = Live.b("mcopt.shade.ssgi", false);
-				Pso pre = Pso.kernel("cortao_pre"), table = Pso.kernel("cortao_table");
-				for (boolean dh : mcopt.metal.shade.dh.ShadeDh.aoAvailable() ? new boolean[] {false, true} : new boolean[] {false}) {
-					if (bounce) warm(ctx, ShadeAo.source(dh, true), new Pso("ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE),
-						new Pso("ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE), pre, table);
-					else warm(ctx, ShadeAo.source(dh, false), new Pso("ao_vs", "cortao_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE), pre, table);
-				}
-				if (Live.b("mcopt.shade.ao.contact", false)) warm(ctx, ShadeAo.contactSource(), Pso.kernel("contact_march"), Pso.kernel("contact_filter"));
-			}));
+			// Match ShadeAo.Pipelines.prepare, including the prepass and table in the joint library.
+			boolean bounce = Live.b("mcopt.shade.ssgi", false);
+			w.add(Map.entry("ambient occlusion", () -> warmAo(ctx, bounce, false)));
+			if (mcopt.metal.shade.dh.ShadeDh.aoAvailable())
+				w.add(Map.entry("DH ambient occlusion", () -> warmAo(ctx, bounce, true)));
 		}
 		if (ShadeConfig.HDR && mcopt.metal.shade.dims.DimsConfig.AURORA != 0 && !"false".equals(System.getProperty("mcopt.shade.aurora.half"))) {
 			// ShadeAurora.render (the first night with an aurora; 2.0.1 opt: RG11B10F)
 			w.add(Map.entry("aurora", () -> warm(ctx, mcopt.metal.shade.dims.ShadeAurora.source(), Pso.fullScreen("shade_aurora_pass", ShadeRender.RG11B10F))));
 		}
 		return w;
+	}
+
+	private static void warmAo(long ctx, boolean bounce, boolean dh) {
+		String source = ShadeAo.source(bounce, dh);
+		Pso pre = Pso.kernel("cortao_pre"), table = Pso.kernel("cortao_table");
+		if (bounce) {
+			warm(ctx, source, pre, table, new Pso("ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE),
+				new Pso("ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE));
+		} else {
+			warm(ctx, source, pre, table, new Pso("ao_vs", "cortao_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE));
+		}
 	}
 
 	/** (dev tools: tools/shade/compilecheck) The warm-up's tasks for ctx by module, to run and time one at a time. */
